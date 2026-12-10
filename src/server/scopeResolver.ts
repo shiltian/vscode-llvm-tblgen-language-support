@@ -44,12 +44,31 @@ export interface ResolverIndex {
   ): { location: Location; symbolKind: SymbolKind } | undefined;
 }
 
+/** What a declaration declares; `record` is a def or defm. */
+export type DeclarationKind =
+  | "class"
+  | "multiclass"
+  | "record"
+  | "defset"
+  | "defvar"
+  | "field"
+  | "templateArg"
+  | "foreachVar"
+  | "iterator";
+
 /**
  * What a name refers to. `className` is the class type of a field or template
- * argument, when it has one.
+ * argument, when it has one. A `local` declaration can only be referenced in
+ * its own file: template arguments, iterators, defvars inside a scope, and
+ * defs in a multiclass (which are only named through the defm).
  */
 export type Declaration =
-  | { kind: "declaration"; location: Location }
+  | {
+      kind: "declaration";
+      location: Location;
+      declares: DeclarationKind;
+      local: boolean;
+    }
   | { kind: "defvar"; location: Location; value: Expression }
   | { kind: "iterator"; location: Location }
   | { kind: "field"; location: Location; className?: string }
@@ -77,7 +96,12 @@ type Role =
   /** Parent lists of defm and multiclass: multiclasses, then classes. */
   | { kind: "multiclass" }
   | { kind: "letTarget"; statement: LetStatement; record?: RecordFrame }
-  | { kind: "declaration"; identifier: Identifier }
+  | {
+      kind: "declaration";
+      identifier: Identifier;
+      declares: DeclarationKind;
+      local: boolean;
+    }
   | { kind: "fieldDeclaration"; field: FieldDef; record?: RecordFrame }
   | { kind: "fieldAccess" };
 
@@ -97,13 +121,20 @@ export function findDefinition(
 
   switch (role.kind) {
     case "declaration":
-      return { kind: "declaration", location: lookup.at(role.identifier) };
+      return {
+        kind: "declaration",
+        location: lookup.at(role.identifier),
+        declares: role.declares,
+        local: role.local,
+      };
     case "fieldDeclaration":
       // A field declared again in a subclass is the inherited field.
       return (
         lookup.inheritedField(role.record, name) ?? {
           kind: "declaration",
           location: lookup.at(role.field.name),
+          declares: "field",
+          local: false,
         }
       );
     case "value":
@@ -204,7 +235,7 @@ class ContextFinder {
     switch (statement.type) {
       case "ClassDef": {
         if (this.on(statement.name)) {
-          return { kind: "declaration", identifier: statement.name };
+          return this.declaration(statement.name, "class", false);
         }
         const frame = this.pushRecord();
         return (
@@ -225,7 +256,7 @@ class ContextFinder {
       }
       case "MultiClassDef": {
         if (this.on(statement.name)) {
-          return { kind: "declaration", identifier: statement.name };
+          return this.declaration(statement.name, "multiclass", false);
         }
         const frame: MulticlassFrame = { kind: "multiclass", templateArgs: [] };
         this.frames.push(frame);
@@ -246,12 +277,17 @@ class ContextFinder {
         );
       case "DefsetDef":
         if (this.on(statement.name)) {
-          return { kind: "declaration", identifier: statement.name };
+          return this.declaration(statement.name, "defset", false);
         }
         return this.statements(statement.body, locals, record);
       case "DefvarDef":
         if (this.on(statement.name)) {
-          return { kind: "declaration", identifier: statement.name };
+          // Only the outermost body holds global defvars.
+          return this.declaration(
+            statement.name,
+            "defvar",
+            this.frames.length > 1,
+          );
         }
         return this.expression(statement.value);
       case "FieldDef":
@@ -277,7 +313,7 @@ class ContextFinder {
         return this.body(statement.body, undefined);
       case "ForeachStatement": {
         if (this.on(statement.variable)) {
-          return { kind: "declaration", identifier: statement.variable };
+          return this.declaration(statement.variable, "foreachVar", true);
         }
         const role = this.expression(statement.iterRange);
         if (role) {
@@ -324,10 +360,19 @@ class ContextFinder {
     return frame;
   }
 
+  private declaration(
+    identifier: Identifier,
+    declares: DeclarationKind,
+    local: boolean,
+  ): Role {
+    return { kind: "declaration", identifier, declares, local };
+  }
+
   /** A def/defm name: a plain name declares it, a pasted name uses values. */
   private objectName(name: Identifier, parts: Identifier[] | undefined): Role {
     if (PLAIN_NAME.test(name.name)) {
-      return { kind: "declaration", identifier: name };
+      const inMulticlass = this.frames.some((f) => f.kind === "multiclass");
+      return this.declaration(name, "record", inMulticlass);
     }
     const part = parts?.find((identifier) => this.on(identifier));
     return part && !part.nameMode ? { kind: "value" } : { kind: "name" };
@@ -341,7 +386,7 @@ class ContextFinder {
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
       if (this.on(arg.name)) {
-        return { kind: "declaration", identifier: arg.name };
+        return this.declaration(arg.name, "templateArg", true);
       }
       if (
         comparePositions(arg.range.start, this.position) <= 0 &&
@@ -467,7 +512,7 @@ class ContextFinder {
         iterators.variables.includes(arg)
       ) {
         if (this.on(arg)) {
-          return { kind: "declaration", identifier: arg };
+          return this.declaration(arg, "iterator", true);
         }
       } else {
         const role = this.expression(arg);

@@ -16,6 +16,9 @@
 //   --rebuild-oracle      regenerate the cache even if it exists
 //   --out <json>          write the per-identifier results
 //   --examples <n>        print up to n examples of each kind of failure
+//   --rename              also check find-references and rename against
+//                         go-to-definition, for each declaration the file names
+//   --rename-limit <n>    check at most n declarations of each kind
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -25,6 +28,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { computeExpectations } from "./expectations.mjs";
 import { buildOracle } from "./oracle.mjs";
+import { checkRename } from "./renameCheck.mjs";
 
 const require = createRequire(import.meta.url);
 const repoRoot = path.resolve(
@@ -49,6 +53,8 @@ const { values: args } = parseArgs({
     "rebuild-oracle": { type: "boolean", default: false },
     out: { type: "string" },
     examples: { type: "string", default: "0" },
+    rename: { type: "boolean", default: false },
+    "rename-limit": { type: "string" },
   },
 });
 if (!args["compile-commands"] || !args.file) {
@@ -77,13 +83,6 @@ console.log(
   `${targetName}: root ${rootFile}, ${visibleFiles.length} visible files`,
 );
 
-const oracle = await loadOracle();
-const occurrences = computeExpectations({ targetFile, oracle, visibleFiles });
-const queries = occurrences.filter(
-  (o) => !o.role.startsWith("decl-") && o.name !== "NAME",
-);
-const queryMs = await queryServer(queries);
-
 const fileLines = new Map();
 const lineText = (file, line) => {
   if (!fileLines.has(file)) {
@@ -95,16 +94,41 @@ const lineText = (file, line) => {
   }
   return fileLines.get(file)[line - 1] ?? "";
 };
-for (const o of queries) o.verdict = judge(o);
 
-printSummary(queries, queryMs);
-const exampleCount = Number(args.examples);
-if (exampleCount > 0) printExamples(queries, exampleCount);
-if (args.out) {
-  fs.writeFileSync(
-    args.out,
-    JSON.stringify(queries.map(({ frame, ...o }) => o)),
-  );
+const oracle = await loadOracle();
+const occurrences = computeExpectations({ targetFile, oracle, visibleFiles });
+const named = occurrences.filter((o) => o.name !== "NAME");
+const queries = named.filter((o) => !o.role.startsWith("decl-"));
+
+const client = await openTargetFile();
+try {
+  // The rename check needs the definitions of declarations too.
+  const queryMs = await queryDefinitions(args.rename ? named : queries);
+  report(queryMs);
+  if (args.rename) {
+    await checkRename({
+      client,
+      targetFile,
+      occurrences: named,
+      limit: Number(args["rename-limit"] ?? Infinity),
+      examples: Number(args.examples),
+    });
+  }
+} finally {
+  await client.shutdown();
+}
+
+function report(queryMs) {
+  for (const o of queries) o.verdict = judge(o);
+  printSummary(queries, queryMs);
+  const exampleCount = Number(args.examples);
+  if (exampleCount > 0) printExamples(queries, exampleCount);
+  if (args.out) {
+    fs.writeFileSync(
+      args.out,
+      JSON.stringify(queries.map(({ frame, location, ...o }) => o)),
+    );
+  }
 }
 
 async function loadOracle() {
@@ -149,54 +173,56 @@ async function loadOracle() {
   return oracle;
 }
 
-// Ask the server for the definition of every query; sets `o.actual`.
-async function queryServer(queries) {
+// Start the server and open the target file in it.
+async function openTargetFile() {
   const { startServer } = compiled("tests/lspTestClient.js");
   const client = await startServer(
     path.dirname(targetFile),
     compileCommandsPath,
   );
-  try {
-    const uri = pathToFileURL(targetFile).toString();
-    const indexed = client.waitForNotification(
-      (m) => m.method === "tablegen/status" && m.params.type === "ready",
-    );
-    client.notify("textDocument/didOpen", {
-      textDocument: {
-        uri,
-        languageId: "tablegen",
-        version: 1,
-        text: fs.readFileSync(targetFile, "utf8"),
-      },
-    });
-    await indexed;
+  const indexed = client.waitForNotification(
+    (m) => m.method === "tablegen/status" && m.params.type === "ready",
+  );
+  client.notify("textDocument/didOpen", {
+    textDocument: {
+      uri: pathToFileURL(targetFile).toString(),
+      languageId: "tablegen",
+      version: 1,
+      text: fs.readFileSync(targetFile, "utf8"),
+    },
+  });
+  await indexed;
+  return client;
+}
 
-    const start = performance.now();
-    const BATCH_SIZE = 200;
-    for (let i = 0; i < queries.length; i += BATCH_SIZE) {
-      const batch = queries.slice(i, i + BATCH_SIZE);
-      const results = await Promise.all(
-        batch.map((o) =>
-          client.request("textDocument/definition", {
-            textDocument: { uri },
-            position: { line: o.line, character: o.col + 1 },
-          }),
-        ),
-      );
-      batch.forEach((o, k) => {
-        const location = Array.isArray(results[k]) ? results[k][0] : results[k];
-        o.actual = location
-          ? {
-              file: path.basename(fileURLToPath(location.uri)),
-              line: location.range.start.line + 1,
-            }
-          : null;
-      });
-    }
-    return performance.now() - start;
-  } finally {
-    await client.shutdown();
+// Ask the server for the definition of each occurrence; sets `o.location`
+// and `o.actual`.
+async function queryDefinitions(occurrences) {
+  const uri = pathToFileURL(targetFile).toString();
+  const start = performance.now();
+  const BATCH_SIZE = 200;
+  for (let i = 0; i < occurrences.length; i += BATCH_SIZE) {
+    const batch = occurrences.slice(i, i + BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map((o) =>
+        client.request("textDocument/definition", {
+          textDocument: { uri },
+          position: { line: o.line, character: o.col + 1 },
+        }),
+      ),
+    );
+    batch.forEach((o, k) => {
+      const location = Array.isArray(results[k]) ? results[k][0] : results[k];
+      o.location = location ?? null;
+      o.actual = location
+        ? {
+            file: path.basename(fileURLToPath(location.uri)),
+            line: location.range.start.line + 1,
+          }
+        : null;
+    });
   }
+  return performance.now() - start;
 }
 
 function judge(o) {

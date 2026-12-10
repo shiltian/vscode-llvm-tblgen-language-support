@@ -4,11 +4,9 @@ import test from "node:test";
 import { TextDocumentSyncKind } from "vscode-languageserver/node";
 
 import {
-  addDeduplicatedTextEdit,
   buildInitializeResult,
   parseErrorsToDiagnostics,
   shouldIncludeDocumentSymbol,
-  shouldIncludeRenameSymbol,
 } from "../server/lspHelpers";
 import { filePathToUri, uriToFilePath } from "../server/pathUtils";
 import { Symbol } from "../server/types";
@@ -40,6 +38,7 @@ test("initialize capabilities only advertise implemented features", () => {
     TextDocumentSyncKind.Incremental,
   );
   assert.equal(result.capabilities.definitionProvider, true);
+  assert.equal(result.capabilities.referencesProvider, true);
   assert.equal(result.capabilities.hoverProvider, false);
 });
 
@@ -49,53 +48,6 @@ test("file URI helpers round-trip encoded paths", () => {
 
   assert.ok(uri.includes("tablegen%20path%20%231"));
   assert.equal(uriToFilePath(uri), filePath);
-});
-
-test("rename helpers deduplicate edits and skip synthetic symbols", () => {
-  const changes: { [uri: string]: { range: typeof range; newText: string }[] } =
-    {};
-  const uri = "file:///rename.td";
-
-  addDeduplicatedTextEdit(changes, uri, range, "New");
-  addDeduplicatedTextEdit(changes, uri, range, "New");
-  assert.equal(changes[uri].length, 1);
-
-  const syntheticSymbol: Symbol = {
-    name: "Generated",
-    kind: "def",
-    location: { uri, range },
-    isSynthetic: true,
-  };
-  assert.equal(
-    shouldIncludeRenameSymbol(syntheticSymbol, undefined, new Set([uri])),
-    false,
-  );
-});
-
-test("rename helper narrows scoped symbols", () => {
-  const uri = "file:///rename-scoped.td";
-  const localSymbol: Symbol = {
-    name: "X",
-    kind: "letBinding",
-    location: { uri, range },
-    scope: "let:1:0",
-  };
-  const otherLocalSymbol: Symbol = {
-    name: "X",
-    kind: "foreachVar",
-    location: { uri, range },
-    scope: "foreach:4:0",
-  };
-  const visibleUris = new Set([uri]);
-
-  assert.equal(
-    shouldIncludeRenameSymbol(localSymbol, "let:1:0", visibleUris),
-    true,
-  );
-  assert.equal(
-    shouldIncludeRenameSymbol(otherLocalSymbol, "let:1:0", visibleUris),
-    false,
-  );
 });
 
 test("document symbol helper keeps only real top-level declarations", () => {
@@ -117,5 +69,8 @@ test("document symbol helper keeps only real top-level declarations", () => {
     shouldIncludeDocumentSymbol(make("InnerField", "field", "class:C")),
     false,
   );
-  assert.equal(shouldIncludeDocumentSymbol(make("Flag", "letBinding")), false);
+  assert.equal(
+    shouldIncludeDocumentSymbol(make("I", "foreachVar", "foreach:0:8")),
+    false,
+  );
 });

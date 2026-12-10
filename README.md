@@ -6,7 +6,8 @@ VSCode extension for LLVM TableGen (`.td`) files with syntax highlighting and la
 
 - Syntax highlighting
 - Go to Definition (classes, defs, multiclasses, fields, template arguments)
-- Rename symbols
+- Find All References
+- Rename symbols (renaming a `defm` also renames the records it generates)
 - Document outline
 - Type-aware field resolution (`obj.field`, `ClassName<args>.field`)
 - `let` binding resolution (jumps to original field definition in parent class)

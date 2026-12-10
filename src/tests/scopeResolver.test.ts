@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { parseTableGen } from "../server/parser";
-import { ResolverIndex, findDefinition } from "../server/scopeResolver";
+import {
+  Declaration,
+  ResolverIndex,
+  findDefinition,
+} from "../server/scopeResolver";
 import { SymbolCollector, SymbolTable } from "../server/symbols";
 import { TypeCollector, TypeSystem } from "../server/typeSystem";
 import { MultiClassDef, ParsedFile, Symbol } from "../server/types";
@@ -53,11 +57,11 @@ function indexFor(parsed: ParsedFile): ResolverIndex {
   };
 }
 
-/**
- * What the name at `@@` resolves to, as "kind line:text" with a 0-based line,
- * or undefined.
- */
-function resolve(source: string): string | undefined {
+/** The declaration of the name at `@@`, and the source without the marker. */
+function declarationAt(source: string): {
+  declaration: Declaration | undefined;
+  text: string;
+} {
   const offset = source.indexOf("@@");
   const text = source.slice(0, offset) + source.slice(offset + 2);
   const before = text.slice(0, offset);
@@ -69,12 +73,29 @@ function resolve(source: string): string | undefined {
 
   const parsed = parseTableGen(text, URI);
   const declaration = findDefinition(parsed, position, word, indexFor(parsed));
+  return { declaration, text };
+}
+
+/**
+ * What the name at `@@` resolves to, as "kind line:text" with a 0-based line,
+ * or undefined.
+ */
+function resolve(source: string): string | undefined {
+  const { declaration, text } = declarationAt(source);
   if (!declaration) {
     return undefined;
   }
   const { start, end } = declaration.location.range;
   const line = text.split("\n")[start.line];
   return `${declaration.kind} ${start.line}:${line.slice(start.character, end.character)}`;
+}
+
+/** For a declaration at `@@`: "<what it declares> local|global". */
+function declared(source: string): string | undefined {
+  const { declaration } = declarationAt(source);
+  return declaration?.kind === "declaration"
+    ? `${declaration.declares} ${declaration.local ? "local" : "global"}`
+    : undefined;
 }
 
 test("a template argument shadows a global def", () => {
@@ -224,6 +245,27 @@ class Pat<SDNode add> { dag D = (@@add 1, 2); }`;
   assert.equal(resolve(source), "templateArg 2:add");
 });
 
+test("names in DAG arguments, casts and value suffixes resolve", () => {
+  const prelude = `class Node;
+class Pat<dag P>;
+def VSrc;
+defvar fmt = 0;
+`;
+  assert.equal(
+    resolve(`${prelude}def : Pat<(Node @@VSrc:$src0, (Node $src1))>;`),
+    "global 2:VSrc",
+  );
+  assert.equal(
+    resolve(`${prelude}defvar N = !cast<@@Node>("V"#fmt);`),
+    "class 0:Node",
+  );
+  assert.equal(resolve(`${prelude}defvar B = @@fmt{0};`), "defvar 3:fmt");
+  assert.equal(
+    resolve(`${prelude}class C<Node P> { bit A = @@P.X[0].Y; }`),
+    "templateArg 4:P",
+  );
+});
+
 test("a redeclared field resolves to the inherited field", () => {
   const source = `class Base { int F = 0; }
 class D : Base { int @@F = 1; }`;
@@ -232,6 +274,24 @@ class D : Base { int @@F = 1; }`;
 
 test("a plain def name declares the def", () => {
   assert.equal(resolve("class C;\ndef @@X : C;"), "declaration 1:X");
+});
+
+test("declarations tell what they declare and whether they are local", () => {
+  assert.equal(declared("class @@C;"), "class global");
+  assert.equal(declared("multiclass @@M { def _a; }"), "multiclass global");
+  assert.equal(declared("def @@R;"), "record global");
+  assert.equal(declared("multiclass M { def @@_a; }"), "record local");
+  assert.equal(
+    declared("class F;\ndefset list<F> @@S = { def A : F; }"),
+    "defset global",
+  );
+  assert.equal(declared("defvar @@V = 1;"), "defvar global");
+  assert.equal(declared("let X = 1 in { defvar @@V = 1; }"), "defvar local");
+  assert.equal(declared("class C { defvar @@V = 1; }"), "defvar local");
+  assert.equal(declared("class C<int @@A>;"), "templateArg local");
+  assert.equal(declared("foreach @@I = [1] in def X#I;"), "foreachVar local");
+  assert.equal(declared("defvar L = !foreach(@@x, [1], x);"), "iterator local");
+  assert.equal(declared("class C { int @@F = 0; }"), "field global");
 });
 
 test("if statements resolve names in the branch at the position", () => {

@@ -16,6 +16,15 @@ function collectSymbols(
   return table;
 }
 
+/** The symbol `name` in `scope`, or a global one without a scope. */
+function find(
+  table: SymbolTable,
+  name: string,
+  scope?: string,
+): Symbol | undefined {
+  return table.findFirstDefinition(name, (s) => s.scope === scope);
+}
+
 function makeSymbol(
   name: string,
   uri: string,
@@ -45,40 +54,14 @@ class C<int N> : Base {
 def R : C<N>;
 `);
 
-  const classDef = table.findDefinition("C");
-  assert.ok(classDef);
-  assert.equal(classDef.kind, "class");
-
-  const recordDef = table.findDefinition("R");
-  assert.ok(recordDef);
-  assert.equal(recordDef.kind, "def");
-
-  const templateArg = table.findDefinition("N", "class:C");
-  assert.ok(templateArg);
-  assert.equal(templateArg.kind, "templateArg");
-
-  const field = table.findDefinition("F", "class:C");
-  assert.ok(field);
-  assert.equal(field.kind, "field");
-
-  const defvar = table.findDefinition("V", "class:C");
-  assert.ok(defvar);
-  assert.equal(defvar.kind, "defvar");
-
-  assert.equal(table.findReferences("Base").length, 1);
-  assert.ok(table.findReferences("N").length >= 2);
+  assert.equal(find(table, "C")?.kind, "class");
+  assert.equal(find(table, "R")?.kind, "def");
+  assert.equal(find(table, "N", "class:C")?.kind, "templateArg");
+  assert.equal(find(table, "F", "class:C")?.kind, "field");
+  assert.equal(find(table, "V", "class:C")?.kind, "defvar");
 });
 
-test("field access adds reference for object but not field name", () => {
-  const table = collectSymbols(`
-defvar P = Obj.Field;
-`);
-
-  assert.equal(table.findReferences("Obj").length, 1);
-  assert.equal(table.findReferences("Field").length, 0);
-});
-
-test("let and foreach define scoped symbols", () => {
+test("let and foreach bodies scope their defvars", () => {
   const table = collectSymbols(`
 let X = 1 in {
   defvar A = X;
@@ -86,68 +69,35 @@ let X = 1 in {
 foreach I = [1, 2] in {
   defvar B = I;
 }
+defvar G = 0;
 `);
 
-  const xDefs = table.findAllDefinitions("X");
-  assert.ok(xDefs.some((d) => d.kind === "letBinding"));
-
-  const iDefs = table.findAllDefinitions("I");
-  assert.ok(iDefs.some((d) => d.kind === "foreachVar"));
-
-  const xRef = table
-    .findReferences("X")
-    .find((ref) => ref.scope?.startsWith("let:"));
-  assert.ok(xRef);
-  const xDef = table.findDefinition("X", xRef.scope);
-  assert.equal(xDef?.kind, "letBinding");
-
-  const iRef = table
-    .findReferences("I")
-    .find((ref) => ref.scope?.startsWith("foreach:"));
-  assert.ok(iRef);
-  const iDef = table.findDefinition("I", iRef.scope);
-  assert.equal(iDef?.kind, "foreachVar");
+  const scopeOf = (name: string, kind: Symbol["kind"]) =>
+    table.findFirstDefinition(name, (s) => s.kind === kind)?.scope;
+  assert.match(scopeOf("I", "foreachVar") ?? "", /^foreach:/);
+  assert.match(scopeOf("A", "defvar") ?? "", /^let:/);
+  assert.match(scopeOf("B", "defvar") ?? "", /^foreach:/);
+  assert.equal(scopeOf("G", "defvar"), undefined);
+  assert.equal(
+    table.findFirstDefinition("X", () => true),
+    undefined,
+  );
 });
 
-test("clearFile removes only symbols and references from that file", () => {
+test("clearFile removes only the symbols of that file", () => {
   const table = new SymbolTable();
   const uriA = "file:///a.td";
   const uriB = "file:///b.td";
 
   table.addSymbol(makeSymbol("Foo", uriA));
   table.addSymbol(makeSymbol("Foo", uriB));
-  table.addReference({
-    name: "Foo",
-    location: {
-      uri: uriA,
-      range: {
-        start: { line: 1, character: 0 },
-        end: { line: 1, character: 3 },
-      },
-    },
-  });
-
-  assert.equal(table.findAllDefinitions("Foo").length, 2);
-  assert.equal(table.findReferences("Foo").length, 1);
-
   table.clearFile(uriA);
 
-  const defsAfter = table.findAllDefinitions("Foo");
-  assert.equal(defsAfter.length, 1);
-  assert.equal(defsAfter[0].location.uri, uriB);
-  assert.equal(table.findReferences("Foo").length, 0);
-});
-
-test("findDefinition prefers non-forward declaration", () => {
-  const table = new SymbolTable();
-  const uri = "file:///forward.td";
-
-  table.addSymbol(makeSymbol("Foo", uri, true));
-  table.addSymbol(makeSymbol("Foo", uri, false));
-
-  const def = table.findDefinition("Foo");
-  assert.ok(def);
-  assert.equal(def.isForwardDeclaration, false);
+  assert.deepEqual(table.getAllSymbolsInFile(uriA), []);
+  assert.equal(
+    table.findFirstDefinition("Foo", () => true)?.location.uri,
+    uriB,
+  );
 });
 
 test("findFirstDefinition filters by predicate and prefers definitions", () => {
@@ -191,18 +141,18 @@ foreach I = [1] in
 `);
 
   for (const name of ["sub0", "sub1", "sub2"]) {
-    const symbol = table.findDefinition(name);
+    const symbol = find(table, name);
     assert.ok(symbol, name);
     assert.equal(symbol.kind, "def");
     assert.equal(symbol.isSynthetic, true);
     assert.equal(symbol.location.range.start.line, 1);
   }
   for (const name of ["I0_8bit", "I1_8bit", "U0_8bit", "U1_8bit"]) {
-    assert.ok(table.findDefinition(name), name);
+    assert.ok(find(table, name), name);
   }
   // Suffix is a defvar, whose value is not evaluated.
-  assert.equal(table.findDefinition("V1Suffix"), undefined);
-  assert.equal(table.findDefinition("V1_x"), undefined);
+  assert.equal(find(table, "V1Suffix"), undefined);
+  assert.equal(find(table, "V1_x"), undefined);
 });
 
 test("defs in a multiclass are marked and get no generated names", () => {
@@ -214,9 +164,9 @@ test("defs in a multiclass are marked and get no generated names", () => {
 def Top : Base;
 `);
 
-  assert.equal(table.findDefinition("_1"), undefined);
-  assert.equal(table.findDefinition("_y")?.inMulticlass, true);
-  assert.equal(table.findDefinition("Top")?.inMulticlass, undefined);
+  assert.equal(find(table, "_1"), undefined);
+  assert.equal(find(table, "_y")?.inMulticlass, true);
+  assert.equal(find(table, "Top")?.inMulticlass, undefined);
 });
 
 test("defs in if statements are collected", () => {
@@ -227,85 +177,11 @@ test("defs in if statements are collected", () => {
 }
 `);
 
-  assert.ok(table.findDefinition("InThen"));
-  assert.ok(table.findDefinition("InElse"));
+  assert.ok(find(table, "InThen"));
+  assert.ok(find(table, "InElse"));
 });
 
-test("getSymbolAtPosition prefers references over symbols", () => {
-  const table = new SymbolTable();
-  const uri = "file:///position.td";
-  const range = {
-    start: { line: 2, character: 1 },
-    end: { line: 2, character: 4 },
-  };
-
-  table.addSymbol({
-    name: "Sym",
-    kind: "def",
-    location: { uri, range },
-  });
-  table.addReference({
-    name: "Ref",
-    location: { uri, range },
-  });
-
-  const atPos = table.getSymbolAtPosition(uri, 2, 2);
-  assert.ok(atPos);
-  assert.equal(atPos.name, "Ref");
-});
-
-test("importData rebuilds name and position lookup indexes", () => {
-  const source = new SymbolTable();
-  const uri = "file:///imported.td";
-  const symbolRange = {
-    start: { line: 3, character: 2 },
-    end: { line: 3, character: 8 },
-  };
-  const refRange = {
-    start: { line: 5, character: 4 },
-    end: { line: 5, character: 10 },
-  };
-
-  source.addSymbol({
-    name: "Imported",
-    kind: "def",
-    location: { uri, range: symbolRange },
-  });
-  source.addReference({
-    name: "Imported",
-    location: { uri, range: refRange },
-  });
-
-  const restored = new SymbolTable();
-  const exported = source.exportData();
-  restored.importData(exported.symbols, exported.references);
-
-  assert.equal(restored.findAllDefinitions("Imported").length, 1);
-  assert.equal(restored.findReferences("Imported").length, 1);
-  assert.equal(restored.getSymbolAtPosition(uri, 3, 3)?.name, "Imported");
-  assert.equal(restored.getSymbolAtPosition(uri, 5, 5)?.name, "Imported");
-});
-
-test("complex pattern expressions collect useful references", () => {
-  const table = collectSymbols(`
-def : GCNPat<
-  (ThreeOpFrag<frag, add> v2i64:$src0, v2i64:$src1, v2i64:$src2),
-  (Inst VSrc:$src0, (i32 (EXTRACT_SUBREG $src1, sub0)), VSrc:$src2)
->;
-`);
-
-  for (const name of [
-    "GCNPat",
-    "ThreeOpFrag",
-    "Inst",
-    "VSrc",
-    "EXTRACT_SUBREG",
-  ]) {
-    assert.ok(table.findReferences(name).length > 0, name);
-  }
-});
-
-test("generated names and indexed bang args collect symbols and references", () => {
+test("pasted def names, foreach variables and fields with bang operators are collected", () => {
   const table = collectSymbols(`
 foreach Type = ["I", "U"] in
   foreach Index = 0-3 in
@@ -315,40 +191,26 @@ class Profile<VOPProfile P> {
 }
 `);
 
-  assert.ok(table.findDefinition('Type#Index#"_8bit"'));
-  assert.ok(
-    table.findAllDefinitions("Index").some((d) => d.kind === "foreachVar"),
-  );
-  assert.ok(table.findDefinition("HasClamp", "class:Profile"));
-  assert.ok(table.findReferences("Extract").length > 0);
-  assert.ok(table.findReferences("Index").length > 0);
-  assert.ok(table.findReferences("Type").length > 0);
-  assert.ok(table.findReferences("P").length > 0);
-  assert.ok(table.findReferences("v4bf16").length > 0);
+  assert.ok(find(table, 'Type#Index#"_8bit"'));
+  assert.ok(table.findFirstDefinition("Index", (s) => s.kind === "foreachVar"));
+  assert.ok(find(table, "HasClamp", "class:Profile"));
 });
 
-test("LLVM value suffix expressions collect useful references", () => {
+test("fields whose values use value suffixes are collected", () => {
   const table = collectSymbols(`
 class C<Profile P> {
   bit A = P.ArgVT[0].IsFP;
   bit B = matrix_a_fmt{0};
   string S = "prefix" # P.Name # "_suffix";
 }
-let append Predicates = [HasFoo] in def D : Base;
 `);
 
-  assert.ok(table.findDefinition("A", "class:C"));
-  assert.ok(table.findDefinition("B", "class:C"));
-  assert.ok(table.findDefinition("S", "class:C"));
-  assert.ok(
-    table.findAllDefinitions("Predicates").some((d) => d.kind === "letBinding"),
-  );
-  for (const name of ["P", "ArgVT", "IsFP", "matrix_a_fmt", "HasFoo"]) {
-    assert.ok(table.findReferences(name).length > 0, name);
-  }
+  assert.ok(find(table, "A", "class:C"));
+  assert.ok(find(table, "B", "class:C"));
+  assert.ok(find(table, "S", "class:C"));
 });
 
-test("pasted generated names keep parent and value references", () => {
+test("defs with pasted names and complex parent arguments are collected", () => {
   const table = collectSymbols(`
 foreach I = [0, 2] in {
   def R#I#_R#!add(I, 1)#_suffix : Tuple<"_suffix", I>;
@@ -359,9 +221,7 @@ def D : Base<"R"#Index,
 class C<int N = !cond(!eq(A, B) : !add(A, 1), true : !mul(B, 2))>;
 `);
 
-  assert.ok(table.findDefinition("R#I#_R#!add(I,1)#_suffix"));
-  assert.ok(table.findDefinition("D"));
-  for (const name of ["Tuple", "Base", "Node", "Index", "A", "B"]) {
-    assert.ok(table.findReferences(name).length > 0, name);
-  }
+  assert.ok(find(table, "R#I#_R#!add(I,1)#_suffix"));
+  assert.ok(find(table, "D"));
+  assert.ok(find(table, "N", "class:C"));
 });

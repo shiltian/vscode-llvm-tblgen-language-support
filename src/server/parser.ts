@@ -36,7 +36,7 @@ type TokenType =
   | "comment"
   | "eof";
 
-interface Token {
+export interface Token {
   type: TokenType;
   value: string;
   range: Range;

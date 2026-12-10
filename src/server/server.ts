@@ -6,9 +6,9 @@ import {
   InitializeResult,
   DefinitionParams,
   Location,
+  ReferenceParams,
   RenameParams,
   WorkspaceEdit,
-  TextEdit,
   DocumentSymbolParams,
   SymbolInformation,
   SymbolKind as LSPSymbolKind,
@@ -19,6 +19,8 @@ import {
   Hover,
   DidChangeWatchedFilesParams,
   FileChangeType,
+  LSPErrorCodes,
+  ResponseError,
 } from "vscode-languageserver/node";
 
 import { TextDocument } from "vscode-languageserver-textdocument";
@@ -52,13 +54,19 @@ import {
 } from "./scopeResolver";
 import { filePathToUri, uriToFilePath } from "./pathUtils";
 import {
-  addDeduplicatedTextEdit,
   buildInitializeResult,
   parseErrorsToDiagnostics,
   shouldIncludeDocumentSymbol,
-  shouldIncludeRenameReference,
-  shouldIncludeRenameSymbol,
 } from "./lspHelpers";
+import {
+  ReferenceFinder,
+  ReferenceHost,
+  Target,
+  invalidName,
+  isDeclaration,
+  renameEdits,
+  renameError,
+} from "./references";
 
 // Create connection and document manager
 const connection = createConnection(ProposedFeatures.all);
@@ -672,30 +680,206 @@ connection.onDefinition(
     }
 
     const doc = documents.get(uri);
-    if (!doc) return null;
+    const parsed = parsedFiles.get(uri);
+    if (!doc || !parsed) return null;
 
     const word = getWordAtPosition(doc, params.position);
     if (!word) return null;
 
     const index = createResolverIndex(getVisibleUris(visibleFiles));
-    const parsed = parsedFiles.get(uri);
-
-    // Check if we're in a field access context (e.g., X.field)
-    if (isFieldAccessContext(doc, params.position)) {
-      return resolveFieldAccessDefinition(doc, params.position, parsed, index);
-    }
-
-    const declaration = parsed
-      ? findDefinition(parsed, params.position, word, index)
-      : undefined;
-    if (!declaration) {
+    const location = definitionAt(
+      { document: doc, parsed, index },
+      params.position,
+      word,
+    );
+    if (!location) {
       sendLog(`Definition not found for '${word}'`);
       return null;
     }
     sendLog(
-      `'${word}' resolved to ${declaration.kind} in ${path.basename(declaration.location.uri)}`,
+      `'${word}' resolved to ${path.basename(location.uri)}:${location.range.start.line + 1}`,
     );
-    return declaration.location;
+    return location;
+  },
+);
+
+/** What resolving a name in one file needs. */
+interface FileContext {
+  document: TextDocument;
+  parsed: ParsedFile;
+  index: ResolverIndex;
+}
+
+/** Where go-to-definition on `word` at `position` lands. */
+function definitionAt(
+  context: FileContext,
+  position: LSPPosition,
+  word: string,
+): Location | null {
+  const { document, parsed, index } = context;
+  if (isFieldAccessContext(document, position)) {
+    return resolveFieldAccessDefinition(document, position, parsed, index);
+  }
+  return findDefinition(parsed, position, word, index)?.location ?? null;
+}
+
+/** The context of an indexed file, with the text it was parsed from. */
+function loadFileContext(uri: string): FileContext | undefined {
+  const parsed = parsedFiles.get(uri);
+  if (!parsed) {
+    return undefined;
+  }
+  let document = documents.get(uri);
+  if (!document) {
+    try {
+      const text = fs.readFileSync(uriToFilePath(uri), "utf-8");
+      document = TextDocument.create(uri, "tablegen", 0, text);
+    } catch {
+      return undefined;
+    }
+  }
+  const visibleFiles = includeGraph.getVisibleFiles(
+    path.normalize(uriToFilePath(uri)),
+  );
+  return {
+    document,
+    parsed,
+    index: createResolverIndex(getVisibleUris(visibleFiles)),
+  };
+}
+
+/** The index as find-references sees it during one request. */
+function createReferenceHost(): ReferenceHost {
+  const contexts = new Map<string, FileContext | undefined>();
+  const contextOf = (uri: string) => {
+    if (!contexts.has(uri)) {
+      contexts.set(uri, loadFileContext(uri));
+    }
+    return contexts.get(uri);
+  };
+  const visibleUrisOf = (uri: string) =>
+    getVisibleUris(
+      includeGraph.getVisibleFiles(path.normalize(uriToFilePath(uri))),
+    );
+
+  return {
+    document: (uri) => contextOf(uri)?.document,
+    definition: (uri, position, name) => {
+      const context = contextOf(uri);
+      return (context && definitionAt(context, position, name)) ?? undefined;
+    },
+    declaration: (location, name) => {
+      const context = contextOf(location.uri);
+      return (
+        context &&
+        findDefinition(
+          context.parsed,
+          location.range.start,
+          name,
+          context.index,
+        )
+      );
+    },
+    classDefinition: (name, location) => {
+      const visible = visibleUrisOf(location.uri);
+      return symbolTable.findFirstDefinition(
+        name,
+        (s) =>
+          s.kind === "class" &&
+          (visible.has(s.location.uri) ||
+            visibleUrisOf(s.location.uri).has(location.uri)),
+      )?.location;
+    },
+    generatedNames: (location) =>
+      symbolTable
+        .getAllSymbolsInFile(location.uri)
+        .filter(
+          (s) =>
+            s.isSynthetic &&
+            !isBefore(s.location.range.start, location.range.start) &&
+            !isBefore(location.range.start, s.location.range.start) &&
+            !isBefore(s.location.range.end, location.range.end) &&
+            !isBefore(location.range.end, s.location.range.end),
+        )
+        .map((s) => s.name),
+    pastedNameAt: (uri, position) =>
+      symbolTable
+        .getAllSymbolsInFile(uri)
+        .find(
+          (s) =>
+            s.isSynthetic &&
+            !isBefore(position, s.location.range.start) &&
+            !isBefore(s.location.range.end, position),
+        )?.location,
+    filesSeeing: (uri) => {
+      const files: string[] = [];
+      for (const file of indexedFiles) {
+        const fileUri = filePathToUri(file);
+        if (
+          fileUri === uri ||
+          getVisibleUris(includeGraph.getVisibleFiles(file)).has(uri)
+        ) {
+          files.push(fileUri);
+        }
+      }
+      return files;
+    },
+  };
+}
+
+function isBefore(a: LSPPosition, b: LSPPosition): boolean {
+  return a.line < b.line || (a.line === b.line && a.character < b.character);
+}
+
+/**
+ * The declaration the identifier at `position` names, after indexing the
+ * whole translation unit so that every file that can name it is searched.
+ */
+async function findReferenceTarget(
+  uri: string,
+  position: LSPPosition,
+): Promise<{ finder: ReferenceFinder; target: Target } | undefined> {
+  await ensureGraphBuilt();
+  flushPendingDocumentParses();
+  const filePath = path.normalize(uriToFilePath(uri));
+  const rootFile = includeGraph.hasRootFiles()
+    ? includeGraph.findRootFile(filePath)
+    : undefined;
+  if (
+    !rootFile ||
+    !(await ensureFilesIndexed(rootFile)) ||
+    !(await ensureFilesIndexed(filePath))
+  ) {
+    return undefined;
+  }
+  // Indexing yields to the event loop, which may have queued edits.
+  flushPendingDocumentParses();
+
+  const finder = new ReferenceFinder(createReferenceHost());
+  const target = finder.target(uri, position);
+  return target && { finder, target };
+}
+
+connection.onReferences(
+  async (params: ReferenceParams): Promise<Location[] | null> => {
+    const startTime = Date.now();
+    const found = await findReferenceTarget(
+      params.textDocument.uri,
+      params.position,
+    );
+    if (!found) {
+      return null;
+    }
+    const { finder, target } = found;
+    const references = finder
+      .references(target)
+      .filter(
+        (r) => params.context.includeDeclaration || !isDeclaration(r, target),
+      );
+    sendLog(
+      `${references.length} references to '${target.origin.name}' in ${formatElapsed(startTime)}`,
+    );
+    return references.map((r) => Location.create(r.uri, r.range));
   },
 );
 
@@ -964,93 +1148,63 @@ function classOfExpression(expression: Expression): string | undefined {
   return inferTypeFromExpression(expression, hasClass)?.name;
 }
 
-// Prepare Rename
+function renameFailure(message: string): ResponseError<void> {
+  return new ResponseError(LSPErrorCodes.RequestFailed, message);
+}
+
 connection.onPrepareRename(
-  async (params: PrepareRenameParams): Promise<LSPRange | null> => {
-    await ensureGraphBuilt();
-    flushPendingDocumentParses();
-
-    const uri = params.textDocument.uri;
-    const filePath = uriToFilePath(uri);
-    const doc = documents.get(uri);
-    if (!doc) return null;
-
-    // Ensure files are indexed
-    await ensureFilesIndexed(filePath);
-
-    const word = getWordAtPosition(doc, params.position);
-    if (!word) return null;
-
-    const defs = symbolTable.findAllDefinitions(word);
-    if (defs.length === 0) {
-      const refs = symbolTable.findReferences(word);
-      if (refs.length === 0) {
-        return null;
-      }
+  async (
+    params: PrepareRenameParams,
+  ): Promise<{ range: LSPRange; placeholder: string } | null> => {
+    const found = await findReferenceTarget(
+      params.textDocument.uri,
+      params.position,
+    );
+    if (!found) {
+      return null;
     }
-
-    return getWordRangeAtPosition(doc, params.position);
+    const error = renameError(found.target);
+    if (error) {
+      throw renameFailure(error);
+    }
+    return {
+      range: found.target.origin.range,
+      placeholder: found.target.origin.name,
+    };
   },
 );
 
-// Rename
 connection.onRenameRequest(
   async (params: RenameParams): Promise<WorkspaceEdit | null> => {
-    await ensureGraphBuilt();
-    flushPendingDocumentParses();
-
-    const uri = params.textDocument.uri;
-    const filePath = uriToFilePath(uri);
-    const doc = documents.get(uri);
-    if (!doc) return null;
-
-    // Ensure files are indexed
-    await ensureFilesIndexed(filePath);
-
-    const word = getWordAtPosition(doc, params.position);
-    if (!word) return null;
-    const symbolInfo = symbolTable.getSymbolAtPosition(
-      uri,
-      params.position.line,
-      params.position.character,
+    const startTime = Date.now();
+    const invalid = invalidName(params.newName);
+    if (invalid) {
+      throw renameFailure(invalid);
+    }
+    const found = await findReferenceTarget(
+      params.textDocument.uri,
+      params.position,
     );
-    const activeScope =
-      symbolInfo?.name === word ? symbolInfo.scope : undefined;
-
-    // Get visible files for scope
-    const visibleFiles = includeGraph.getVisibleFiles(filePath);
-    const visibleUris = new Set(visibleFiles.map((f) => filePathToUri(f)));
-
-    const newName = params.newName;
-    const changes: { [uri: string]: TextEdit[] } = {};
-
-    // Find all definitions in visible files
-    const defs = symbolTable.findAllDefinitions(word);
-    for (const def of defs) {
-      if (shouldIncludeRenameSymbol(def, activeScope, visibleUris)) {
-        addDeduplicatedTextEdit(
-          changes,
-          def.location.uri,
-          def.location.range,
-          newName,
-        );
-      }
+    if (!found) {
+      return null;
     }
-
-    // Find all references in visible files
-    const refs = symbolTable.findReferences(word);
-    for (const ref of refs) {
-      if (shouldIncludeRenameReference(ref, activeScope, visibleUris)) {
-        addDeduplicatedTextEdit(
-          changes,
-          ref.location.uri,
-          ref.location.range,
-          newName,
-        );
-      }
+    const { finder, target } = found;
+    const error = renameError(target);
+    if (error) {
+      throw renameFailure(error);
     }
-
-    return { changes };
+    const result = renameEdits(
+      target,
+      finder.references(target),
+      params.newName,
+    );
+    if ("error" in result) {
+      throw renameFailure(result.error);
+    }
+    sendLog(
+      `Renamed '${target.name}' in ${Object.keys(result.changes).length} files in ${formatElapsed(startTime)}`,
+    );
+    return { changes: result.changes };
   },
 );
 
@@ -1099,8 +1253,6 @@ function symbolKindToLSP(kind: SymbolKind): LSPSymbolKind {
       return LSPSymbolKind.TypeParameter;
     case "foreachVar":
       return LSPSymbolKind.Variable;
-    case "letBinding":
-      return LSPSymbolKind.Variable;
     default:
       return LSPSymbolKind.Variable;
   }
@@ -1148,34 +1300,6 @@ function isFieldAccessContext(
   }
 
   return false;
-}
-
-function getWordRangeAtPosition(
-  doc: TextDocument,
-  position: LSPPosition,
-): LSPRange | null {
-  const text = doc.getText();
-  const offset = doc.offsetAt(position);
-
-  let start = offset;
-  let end = offset;
-
-  while (start > 0 && /[a-zA-Z0-9_]/.test(text[start - 1])) {
-    start--;
-  }
-
-  while (end < text.length && /[a-zA-Z0-9_]/.test(text[end])) {
-    end++;
-  }
-
-  if (start === end) {
-    return null;
-  }
-
-  return {
-    start: doc.positionAt(start),
-    end: doc.positionAt(end),
-  };
 }
 
 // Listen

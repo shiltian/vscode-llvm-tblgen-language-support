@@ -270,8 +270,7 @@ export type SymbolKind =
   | "defvar"
   | "field"
   | "templateArg"
-  | "foreachVar"
-  | "letBinding";
+  | "foreachVar";
 
 export interface Symbol {
   name: string;
@@ -281,11 +280,4 @@ export interface Symbol {
   isForwardDeclaration?: boolean; // For class forward declarations
   isSynthetic?: boolean; // For generated symbols without an independent source range
   inMulticlass?: boolean; // For defs/defms that only exist when a defm instantiates their multiclass
-}
-
-export interface SymbolReference {
-  name: string;
-  location: Location;
-  scope?: string; // The scope this reference is in
-  definitionLocation?: Location;
 }
