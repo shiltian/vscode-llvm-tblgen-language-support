@@ -2,6 +2,12 @@
 .vscode-test/**
 src/**
 scripts/**
+out/tests/**
+.agents
+.claude
+.codex
+.cursor
+AGENTS.md
 .gitignore
 tsconfig.json
 **/*.ts
