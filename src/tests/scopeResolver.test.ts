@@ -23,7 +23,7 @@ function indexFor(parsed: ParsedFile): ResolverIndex {
   const isGlobal = (s: Symbol) =>
     s.kind === "defvar"
       ? s.scope === undefined
-      : ["def", "defm", "defset"].includes(s.kind) && !s.inMulticlass;
+      : ["def", "defset"].includes(s.kind) && !s.inMulticlass;
 
   return {
     findClass: (name) =>
@@ -42,7 +42,12 @@ function indexFor(parsed: ParsedFile): ResolverIndex {
       );
     },
     findGlobal: (name) => {
-      const symbol = symbols.findFirstDefinition(name, isGlobal);
+      const symbol =
+        symbols.findFirstDefinition(name, isGlobal) ??
+        symbols.findFirstDefinition(
+          name,
+          (s) => s.kind === "defm" && !s.inMulticlass,
+        );
       return symbol && { location: symbol.location, symbolKind: symbol.kind };
     },
   };
@@ -146,6 +151,15 @@ test("!foreach and !foldl bind variables in their bodies", () => {
     resolve("defvar S = !foldl(0, [1, 2], acc, x, !add(@@acc, x));"),
     "iterator 0:acc",
   );
+});
+
+test("bang operator variables in a foreach range resolve", () => {
+  const source = "foreach B = !filter(v, [1, 2], !eq(v, 1)) in def X#B;";
+  const at = (offset: number) =>
+    resolve(source.slice(0, offset) + "@@" + source.slice(offset));
+  assert.equal(at(source.indexOf("v,")), "declaration 0:v");
+  assert.equal(at(source.indexOf("v, 1")), "iterator 0:v");
+  assert.equal(at(source.lastIndexOf("B")), "iterator 0:B");
 });
 
 test("names in a pasted def name are local or literal", () => {

@@ -62,10 +62,7 @@ export function withIterator(
   bindings: NameBindings,
   stmt: ForeachStatement,
 ): Map<string, readonly string[] | undefined> {
-  const values =
-    stmt.iterRange.type === "RawExpr"
-      ? evaluateForeachRange(stmt.iterRange.text, bindings)
-      : undefined;
+  const values = evaluateForeachRange(stmt.rangeText, bindings);
   return new Map(bindings).set(stmt.variable.name, values);
 }
 

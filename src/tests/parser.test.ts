@@ -512,6 +512,20 @@ class C<int N = !cond(!eq(A, B) : !add(A, 1), true : !mul(B, 2))>;
   assert.ok(cls.templateArgs[0].defaultValue);
 });
 
+test("a foreach range that is an expression is parsed as one", () => {
+  const parsed = parse(
+    'foreach T = ["I", "U"] in def A#T;\nforeach V = !filter(v, L, v) in def B#V;\n',
+  );
+
+  assert.equal(parsed.errors.length, 0);
+  const [list, filter] = parsed.statements;
+  assert.ok(list.type === "ForeachStatement");
+  assert.equal(list.iterRange.type, "ListExpr");
+  assert.equal(list.rangeText, '["I","U"]');
+  assert.ok(filter.type === "ForeachStatement");
+  assert.equal(filter.iterRange.type, "BangOperator");
+});
+
 test("parses foreach ranges and indexed field expressions", () => {
   const parsed = parse(`
 foreach Index = 0-3 in {
@@ -527,6 +541,7 @@ class Profile<VOPProfile P> {
   const foreachStmt = parsed.statements[0];
   assert.equal(foreachStmt.type, "ForeachStatement");
   assert.equal(foreachStmt.iterRange.type, "RawExpr");
+  assert.equal(foreachStmt.rangeText, "0-3");
   assert.equal(foreachStmt.body[0].type, "RecordDef");
   assert.equal(foreachStmt.body[0].name?.name, "Item#Index");
 

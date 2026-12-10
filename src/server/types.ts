@@ -124,6 +124,8 @@ export interface ForeachStatement extends ASTNode {
   type: "ForeachStatement";
   variable: Identifier;
   iterRange: Expression;
+  /** The range as written, without whitespace; `0-31` is only this. */
+  rangeText: string;
   body: Statement[];
 }
 

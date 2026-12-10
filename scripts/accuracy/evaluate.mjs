@@ -230,12 +230,14 @@ function isFieldRedeclaration(o) {
 }
 
 // llvm-tblgen does not always report the defm sequence of a record; the defm
-// that instantiates it is a valid target.
+// that instantiates it is a valid target, unless a def has that very name.
 function isDefmInstantiation(o) {
   const m = lineText(o.actual.file, o.actual.line).match(
     /^\s*defm\s+([A-Za-z_]\w*)/,
   );
-  return m !== null && o.name.includes(m[1]);
+  if (m === null || !o.name.includes(m[1])) return false;
+  const expected = lineText(o.expected.loc.file, o.expected.loc.line);
+  return !new RegExp(`^\\s*def\\s+${o.name}\\b`).test(expected);
 }
 
 // "value->targ" -> "template arg", "parent-mc->multiclass" -> "parent

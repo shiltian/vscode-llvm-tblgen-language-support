@@ -258,11 +258,21 @@ async function buildIncludeGraph(): Promise<void> {
   }
 }
 
+// Indexing runs one at a time: files count as indexed before the composite
+// defm symbols of their batch are registered.
+let indexingQueue: Promise<unknown> = Promise.resolve();
+
 /**
  * Ensure all files visible from a given file are indexed.
  * This is called lazily when we need to look up symbols.
  */
-async function ensureFilesIndexed(filePath: string): Promise<boolean> {
+function ensureFilesIndexed(filePath: string): Promise<boolean> {
+  const indexed = indexingQueue.then(() => indexVisibleFiles(filePath));
+  indexingQueue = indexed.catch(() => undefined);
+  return indexed;
+}
+
+async function indexVisibleFiles(filePath: string): Promise<boolean> {
   // Wait for graph to be built
   while (isBuildingGraph) {
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -702,11 +712,14 @@ function getVisibleUris(visibleFiles: string[]): Set<string> {
   return uris;
 }
 
-/** Defs, defm-generated records, defsets and top-level defvars. */
+/**
+ * Defs, defm-generated records, defsets and top-level defvars. A defm's own
+ * name is a record only if its multiclass defines NAME, which usually makes
+ * it a generated name.
+ */
 function isGlobalValue(symbol: Symbol): boolean {
   switch (symbol.kind) {
     case "def":
-    case "defm":
     case "defset":
       return !symbol.inMulticlass;
     case "defvar":
@@ -745,7 +758,11 @@ function createResolverIndex(visibleUris: Set<string>): ResolverIndex {
       };
     },
     findGlobal: (name) => {
-      const symbol = findVisible(name, isGlobalValue);
+      const symbol =
+        findVisible(name, isGlobalValue) ??
+        // The multiclass may define NAME with a suffix we can't evaluate,
+        // such as a template argument that is "".
+        findVisible(name, (s) => s.kind === "defm" && !s.inMulticlass);
       return symbol && { location: symbol.location, symbolKind: symbol.kind };
     },
   };

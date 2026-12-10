@@ -1465,7 +1465,11 @@ export class Parser {
       this.advance();
     }
 
-    const iterRange = this.parseExpressionUntilKeyword("in");
+    const rangeStart = this.pos;
+    const raw = this.parseExpressionUntilKeyword("in");
+    const rangeText = raw.type === "RawExpr" ? raw.text : "";
+    const iterRange =
+      raw.type === "RawExpr" ? this.reparseExpression(rangeStart, raw) : raw;
 
     let body: Statement[] = [];
     if (this.match("keyword", "in")) {
@@ -1484,9 +1488,25 @@ export class Parser {
       type: "ForeachStatement",
       variable,
       iterRange,
+      rangeText,
       body,
       range: { start, end: this.peek().range.start },
     };
+  }
+
+  /**
+   * The tokens from `start` to the current position as an expression, if
+   * they parse as exactly one; otherwise `raw`.
+   */
+  private reparseExpression(start: number, raw: RawExpr): Expression {
+    const end = this.pos;
+    const errorCount = this.errors.length;
+    this.pos = start;
+    const expression = this.parseExpression();
+    const parsed = this.pos === end && this.errors.length === errorCount;
+    this.pos = end;
+    this.errors.length = errorCount;
+    return parsed ? expression : raw;
   }
 
   private parseExpressionUntilKeyword(keyword: string): Expression {

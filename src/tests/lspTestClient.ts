@@ -1,4 +1,6 @@
 import { ChildProcess, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -167,4 +169,43 @@ export async function startServer(
     throw new Error(`Server failed to start: ${status.params.message}`);
   }
   return client;
+}
+
+/**
+ * Run `body` against a server for a temporary workspace holding `files`, with
+ * Root.td as the only root file.
+ */
+export async function withServer(
+  files: Record<string, string>,
+  body: (client: LspTestClient, dir: string) => Promise<void>,
+): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tblgen-server-"));
+  for (const [name, content] of Object.entries(files)) {
+    fs.writeFileSync(path.join(dir, name), content, "utf-8");
+  }
+  const compileCommands = path.join(dir, "tablegen_compile_commands.yml");
+  fs.writeFileSync(
+    compileCommands,
+    `--- !FileInfo:\n  filepath: "${path.join(dir, "Root.td")}"\n  includes: "${dir}"\n`,
+    "utf-8",
+  );
+
+  const client = await startServer(dir, compileCommands);
+  try {
+    await body(client, dir);
+  } finally {
+    await client.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export function openDocument(client: LspTestClient, file: string): void {
+  client.notify("textDocument/didOpen", {
+    textDocument: {
+      uri: pathToFileURL(file).toString(),
+      languageId: "tablegen",
+      version: 1,
+      text: fs.readFileSync(file, "utf-8"),
+    },
+  });
 }
