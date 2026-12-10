@@ -98,3 +98,79 @@ include "Real.td"
 
   assert.deepEqual(extractIncludeNames(content), ["Real.td"]);
 });
+
+test("include extraction handles comment and string edge cases", () => {
+  const content = [
+    "/* multi-line",
+    'include "InBlock.td" */ include "AfterBlock.td"',
+    'string URL = "http://example.com"; // include "Trailing.td"',
+    'string Q = "say \\"hi /* not a comment";',
+    'include "AfterString.td"',
+    '/* unterminated include "Unterminated.td"',
+  ].join("\n");
+
+  assert.deepEqual(extractIncludeNames(content), [
+    "AfterBlock.td",
+    "AfterString.td",
+  ]);
+});
+
+test("updateFileContent reports whether a file's includes changed", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tblgen-graph-"));
+  try {
+    const root = path.join(tmpDir, "Root.td");
+    const oldLeaf = path.join(tmpDir, "Old.td");
+    const newLeaf = path.join(tmpDir, "New.td");
+    const outside = path.join(tmpDir, "Outside.td");
+
+    fs.writeFileSync(root, 'include "Old.td"\n', "utf-8");
+    fs.writeFileSync(oldLeaf, "", "utf-8");
+    fs.writeFileSync(newLeaf, "", "utf-8");
+    fs.writeFileSync(outside, "", "utf-8");
+
+    const graph = new IncludeGraph();
+    graph.initialize(new Map([[root, []]]));
+
+    assert.equal(
+      graph.updateFileContent(root, '// edited\ninclude "Old.td"\ndef X;\n'),
+      false,
+    );
+    assert.equal(graph.updateFileContent(oldLeaf, "def Y;\n"), false);
+    assert.equal(graph.updateFileContent(outside, 'include "New.td"\n'), false);
+    assert.equal(graph.updateFileContent(root, 'include "New.td"\n'), true);
+
+    graph.rebuild();
+    assert.deepEqual(graph.getVisibleFiles(root), [root, newLeaf]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("include graph rebuild reuses cached include lists until a file is invalidated", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tblgen-graph-"));
+  try {
+    const root = path.join(tmpDir, "Root.td");
+    const leaf = path.join(tmpDir, "Leaf.td");
+    const extra = path.join(tmpDir, "Extra.td");
+
+    fs.writeFileSync(root, 'include "Leaf.td"\n', "utf-8");
+    fs.writeFileSync(leaf, "", "utf-8");
+    fs.writeFileSync(extra, "", "utf-8");
+
+    const graph = new IncludeGraph();
+    graph.initialize(new Map([[root, []]]));
+
+    fs.writeFileSync(leaf, 'include "Extra.td"\n', "utf-8");
+    graph.rebuild();
+    const stats = graph.getCacheStats();
+    assert.equal(stats.includeNameCacheMisses, 0);
+    assert.equal(stats.includeResolutionCacheMisses, 0);
+    assert.deepEqual(graph.getVisibleFiles(root), [root, leaf]);
+
+    graph.invalidateFile(leaf);
+    graph.rebuild();
+    assert.deepEqual(graph.getVisibleFiles(root), [root, leaf, extra]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

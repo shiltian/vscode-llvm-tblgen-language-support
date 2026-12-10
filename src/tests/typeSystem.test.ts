@@ -428,3 +428,44 @@ test("clearFile invalidates inherited field caches in other files", () => {
   assert.equal(fields.has("Old"), false);
   assert.equal(fields.has("New"), true);
 });
+
+test("addClass invalidates cached inherited fields of existing subclasses", () => {
+  const typeSystem = new TypeSystem();
+  const uri = "file:///late_parent.td";
+
+  addClass(typeSystem, {
+    name: "Child",
+    kind: "class",
+    location: {
+      uri,
+      range: {
+        start: { line: 0, character: 0 },
+        end: { line: 0, character: 5 },
+      },
+    },
+    uri,
+    parentClasses: ["Base"],
+    arguments: [],
+    fields: new Map(),
+    isForwardDeclaration: false,
+  });
+  assert.equal(typeSystem.getAllFields("Child").has("F"), false);
+
+  addClass(typeSystem, {
+    name: "Base",
+    kind: "class",
+    location: {
+      uri,
+      range: {
+        start: { line: 1, character: 0 },
+        end: { line: 1, character: 4 },
+      },
+    },
+    uri,
+    parentClasses: [],
+    arguments: [],
+    fields: new Map([["F", field("F", uri, 2)]]),
+    isForwardDeclaration: false,
+  });
+  assert.equal(typeSystem.getAllFields("Child").has("F"), true);
+});

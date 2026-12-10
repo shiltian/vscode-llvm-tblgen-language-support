@@ -77,6 +77,8 @@ type PendingDocumentParse = {
 };
 
 const pendingDocumentParses = new Map<string, PendingDocumentParse>();
+// Open document URI -> version whose text is currently indexed
+const indexedDocumentVersions = new Map<string, number>();
 
 // Workspace state
 let workspaceFolders: string[] = [];
@@ -346,6 +348,7 @@ function parseAndIndexFile(uri: string): ParsedFile | undefined {
     const openDocument = documents.get(uri);
     if (openDocument) {
       content = openDocument.getText();
+      indexedDocumentVersions.set(uri, openDocument.version);
     } else {
       const filePath = uriToFilePath(uri);
       content = fs.readFileSync(filePath, "utf-8");
@@ -391,6 +394,9 @@ function parseAndIndexText(
 }
 
 function publishDiagnostics(uri: string, parsed: ParsedFile): void {
+  if (!documents.get(uri)) {
+    return;
+  }
   connection.sendDiagnostics({
     uri,
     diagnostics: parseErrorsToDiagnostics(parsed.errors),
@@ -476,6 +482,7 @@ async function forceReindex(): Promise<void> {
   typeSystem.clear();
   parsedFiles.clear();
   indexedFiles.clear();
+  indexedDocumentVersions.clear();
   fileMulticlassNodes.clear();
   multiclassIndex.clear();
   includeGraph.clear();
@@ -495,6 +502,7 @@ connection.onRequest("tablegen/reindex", async () => {
 });
 
 function clearIndexedFile(uri: string): void {
+  indexedDocumentVersions.delete(uri);
   symbolTable.clearFile(uri);
   typeSystem.clearFile(uri);
   parsedFiles.delete(uri);
@@ -527,7 +535,6 @@ connection.onDidChangeWatchedFiles((params: DidChangeWatchedFilesParams) => {
 
   if (shouldRebuildGraph) {
     includeGraph.rebuild();
-    indexedFiles.clear();
   }
 });
 
@@ -535,20 +542,13 @@ function parseAndIndexDocument(
   document: TextDocument,
   options: { registerCompositeSymbols?: boolean } = {},
 ): ParsedFile {
-  const oldIncludes = parsedFiles
-    .get(document.uri)
-    ?.includes.map((include) => include.path)
-    .join("\0");
   const parsed = parseAndIndexText(document.uri, document.getText(), options);
+  indexedDocumentVersions.set(document.uri, document.version);
   const filePath = path.normalize(uriToFilePath(document.uri));
   indexedFiles.add(filePath);
 
-  const newIncludes = parsed.includes.map((include) => include.path).join("\0");
-  includeGraph.setFileContentOverride(filePath, document.getText());
-  if (oldIncludes !== newIncludes) {
+  if (includeGraph.updateFileContent(filePath, document.getText())) {
     includeGraph.rebuild();
-    indexedFiles.clear();
-    indexedFiles.add(filePath);
   }
 
   return parsed;
@@ -562,7 +562,9 @@ function scheduleDocumentParse(document: TextDocument): void {
 
   const timer = setTimeout(() => {
     pendingDocumentParses.delete(document.uri);
-    parseAndIndexDocument(document, { registerCompositeSymbols: true });
+    if (indexedDocumentVersions.get(document.uri) !== document.version) {
+      parseAndIndexDocument(document, { registerCompositeSymbols: true });
+    }
   }, DOCUMENT_PARSE_DEBOUNCE_MS);
 
   pendingDocumentParses.set(document.uri, { timer, document });
@@ -576,7 +578,9 @@ function flushPendingDocumentParse(uri: string): void {
 
   clearTimeout(pending.timer);
   pendingDocumentParses.delete(uri);
-  parseAndIndexDocument(pending.document, { registerCompositeSymbols: true });
+  if (indexedDocumentVersions.get(uri) !== pending.document.version) {
+    parseAndIndexDocument(pending.document, { registerCompositeSymbols: true });
+  }
 }
 
 function flushPendingDocumentParses(): void {
@@ -587,10 +591,12 @@ function flushPendingDocumentParses(): void {
 
 // Document change handlers
 documents.onDidOpen(async (event) => {
-  const filePath = uriToFilePath(event.document.uri);
-  includeGraph.setFileContentOverride(filePath, event.document.getText());
-  includeGraph.rebuild();
-  indexedFiles.clear();
+  const filePath = path.normalize(uriToFilePath(event.document.uri));
+  if (includeGraph.updateFileContent(filePath, event.document.getText())) {
+    includeGraph.rebuild();
+  }
+  // Re-index the open file: it may have been indexed from disk before.
+  indexedFiles.delete(filePath);
   await ensureFilesIndexed(filePath);
 });
 
@@ -600,6 +606,7 @@ documents.onDidChangeContent((event) => {
 
 documents.onDidClose((event) => {
   flushPendingDocumentParse(event.document.uri);
+  indexedDocumentVersions.delete(event.document.uri);
   connection.sendDiagnostics({ uri: event.document.uri, diagnostics: [] });
   // Keep parsed data for cross-file references
 });

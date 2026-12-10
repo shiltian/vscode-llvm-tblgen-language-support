@@ -120,6 +120,53 @@ const BANG_OPERATORS = new Set([
   "repr",
 ]);
 
+const CH_TAB = 9;
+const CH_LF = 10;
+const CH_CR = 13;
+const CH_SPACE = 32;
+const CH_BANG = 33;
+const CH_QUOTE = 34;
+const CH_HASH = 35;
+const CH_DOLLAR = 36;
+const CH_STAR = 42;
+const CH_MINUS = 45;
+const CH_SLASH = 47;
+const CH_0 = 48;
+const CH_1 = 49;
+const CH_UPPER_B = 66;
+const CH_UPPER_X = 88;
+const CH_LBRACKET = 91;
+const CH_BACKSLASH = 92;
+const CH_UNDERSCORE = 95;
+const CH_LOWER_B = 98;
+const CH_LOWER_X = 120;
+const CH_LBRACE = 123;
+
+const PUNCTUATION_CODES = new Set(
+  Array.from("{}[]()<>:;,=.", (ch) => ch.charCodeAt(0)),
+);
+
+// Character classes take char codes; NaN (past the end of text) never matches.
+function isDigit(c: number): boolean {
+  return c >= CH_0 && c <= 57;
+}
+
+function isLetter(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+function isIdentifierStart(c: number): boolean {
+  return isLetter(c) || c === CH_UNDERSCORE;
+}
+
+function isIdentifierChar(c: number): boolean {
+  return isIdentifierStart(c) || isDigit(c);
+}
+
+function isHexDigit(c: number): boolean {
+  return isDigit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
 export class Lexer {
   private text: string;
   private pos: number = 0;
@@ -136,238 +183,196 @@ export class Lexer {
     return { line: this.line, character: this.character };
   }
 
-  private peek(offset: number = 0): string {
-    return this.text[this.pos + offset] || "";
+  private code(offset: number = 0): number {
+    return this.text.charCodeAt(this.pos + offset);
   }
 
-  private advance(): string {
-    const ch = this.text[this.pos++];
-    if (ch === "\n") {
+  private advance(): void {
+    if (this.text.charCodeAt(this.pos++) === CH_LF) {
       this.line++;
       this.character = 0;
     } else {
       this.character++;
     }
-    return ch;
+  }
+
+  /** Move to `end`; text[pos, end) must not contain newlines. */
+  private advanceInLine(end: number): void {
+    this.character += end - this.pos;
+    this.pos = end;
+  }
+
+  /** Move to `end`, tracking newlines in text[pos, end). */
+  private advanceTo(end: number): void {
+    let newline = this.text.indexOf("\n", this.pos);
+    while (newline >= 0 && newline < end) {
+      this.line++;
+      this.pos = newline + 1;
+      this.character = 0;
+      newline = this.text.indexOf("\n", this.pos);
+    }
+    this.advanceInLine(end);
   }
 
   private skipWhitespace(): void {
-    while (this.pos < this.text.length) {
-      const ch = this.peek();
-      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
-        this.advance();
-      } else if (ch === "/" && this.peek(1) === "/") {
-        // Line comment
-        while (this.pos < this.text.length && this.peek() !== "\n") {
-          this.advance();
-        }
-      } else if (ch === "/" && this.peek(1) === "*") {
-        // Block comment
-        this.advance(); // /
-        this.advance(); // *
-        while (this.pos < this.text.length) {
-          if (this.peek() === "*" && this.peek(1) === "/") {
-            this.advance(); // *
-            this.advance(); // /
-            break;
-          }
-          this.advance();
-        }
+    const text = this.text;
+    const length = text.length;
+    while (this.pos < length) {
+      const c = text.charCodeAt(this.pos);
+      if (c === CH_SPACE || c === CH_TAB || c === CH_CR) {
+        this.pos++;
+        this.character++;
+      } else if (c === CH_LF) {
+        this.pos++;
+        this.line++;
+        this.character = 0;
+      } else if (c === CH_SLASH && this.code(1) === CH_SLASH) {
+        const newline = text.indexOf("\n", this.pos);
+        this.advanceInLine(newline < 0 ? length : newline);
+      } else if (c === CH_SLASH && this.code(1) === CH_STAR) {
+        const close = text.indexOf("*/", this.pos + 2);
+        this.advanceTo(close < 0 ? length : close + 2);
       } else {
         break;
       }
     }
+  }
+
+  private token(type: TokenType, value: string, start: Position): Token {
+    return { type, value, range: { start, end: this.currentPos() } };
   }
 
   private readString(): Token {
     const start = this.currentPos();
+    const text = this.text;
     this.advance(); // opening quote
     let value = "";
-    while (this.pos < this.text.length && this.peek() !== '"') {
-      if (this.peek() === "\\") {
-        this.advance();
-        value += this.advance();
-      } else {
-        value += this.advance();
+    let segmentStart = this.pos;
+    while (this.pos < text.length) {
+      const c = text.charCodeAt(this.pos);
+      if (c === CH_QUOTE) {
+        break;
       }
+      if (c === CH_BACKSLASH) {
+        // Drop the backslash and keep the escaped character verbatim.
+        value += text.slice(segmentStart, this.pos);
+        this.advance();
+        segmentStart = this.pos;
+      }
+      this.advance();
     }
+    value += text.slice(segmentStart, this.pos);
     this.advance(); // closing quote
-    return {
-      type: "string",
-      value,
-      range: { start, end: this.currentPos() },
-    };
+    return this.token("string", value, start);
   }
 
   private readCode(): Token {
     const start = this.currentPos();
-    this.advance(); // [
-    this.advance(); // {
-    let value = "";
-    while (this.pos < this.text.length) {
-      if (this.peek() === "}" && this.peek(1) === "]") {
-        this.advance(); // }
-        this.advance(); // ]
-        break;
-      }
-      value += this.advance();
-    }
-    return {
-      type: "code",
-      value,
-      range: { start, end: this.currentPos() },
-    };
+    const contentStart = this.pos + 2; // after [{
+    const close = this.text.indexOf("}]", contentStart);
+    const contentEnd = close < 0 ? this.text.length : close;
+    const value = this.text.slice(contentStart, contentEnd);
+    this.advanceTo(close < 0 ? contentEnd : close + 2);
+    return this.token("code", value, start);
   }
 
   private readNumber(): Token {
     const start = this.currentPos();
-    let value = "";
-
-    if (this.peek() === "-") {
-      value += this.advance();
+    const text = this.text;
+    let end = this.pos;
+    if (text.charCodeAt(end) === CH_MINUS) {
+      end++;
     }
-
-    if (this.peek() === "0" && (this.peek(1) === "x" || this.peek(1) === "X")) {
-      value += this.advance(); // 0
-      value += this.advance(); // x
-      while (/[0-9A-Fa-f]/.test(this.peek())) {
-        value += this.advance();
-      }
+    const first = text.charCodeAt(end);
+    const second = text.charCodeAt(end + 1);
+    if (first === CH_0 && (second === CH_LOWER_X || second === CH_UPPER_X)) {
+      end += 2;
+      while (isHexDigit(text.charCodeAt(end))) end++;
     } else if (
-      this.peek() === "0" &&
-      (this.peek(1) === "b" || this.peek(1) === "B")
+      first === CH_0 &&
+      (second === CH_LOWER_B || second === CH_UPPER_B)
     ) {
-      value += this.advance(); // 0
-      value += this.advance(); // b
-      while (/[01]/.test(this.peek())) {
-        value += this.advance();
+      end += 2;
+      while (text.charCodeAt(end) === CH_0 || text.charCodeAt(end) === CH_1) {
+        end++;
       }
     } else {
-      while (/[0-9]/.test(this.peek())) {
-        value += this.advance();
-      }
+      while (isDigit(text.charCodeAt(end))) end++;
     }
-
-    return {
-      type: "number",
-      value,
-      range: { start, end: this.currentPos() },
-    };
+    const value = text.slice(this.pos, end);
+    this.advanceInLine(end);
+    return this.token("number", value, start);
   }
 
-  private readIdentifier(): Token {
+  /** Read identifier characters starting at `pos + skip`. */
+  private readWord(type: TokenType, skip: number): Token {
     const start = this.currentPos();
-    let value = "";
-    while (/[a-zA-Z0-9_]/.test(this.peek())) {
-      value += this.advance();
+    const text = this.text;
+    let end = this.pos + skip;
+    while (isIdentifierChar(text.charCodeAt(end))) end++;
+    const value = text.slice(this.pos, end);
+    this.advanceInLine(end);
+    if (type === "identifier" && KEYWORDS.has(value)) {
+      type = "keyword";
     }
-    const type = KEYWORDS.has(value) ? "keyword" : "identifier";
-    return {
-      type,
-      value,
-      range: { start, end: this.currentPos() },
-    };
-  }
-
-  private readDollarIdentifier(): Token {
-    const start = this.currentPos();
-    let value = this.advance(); // $
-    while (/[a-zA-Z0-9_]/.test(this.peek())) {
-      value += this.advance();
-    }
-    return {
-      type: "identifier",
-      value,
-      range: { start, end: this.currentPos() },
-    };
+    return this.token(type, value, start);
   }
 
   nextToken(): Token {
-    this.skipWhitespace();
+    for (;;) {
+      this.skipWhitespace();
 
-    if (this.pos >= this.text.length) {
-      return {
-        type: "eof",
-        value: "",
-        range: { start: this.currentPos(), end: this.currentPos() },
-      };
-    }
-
-    const start = this.currentPos();
-    const ch = this.peek();
-
-    // String
-    if (ch === '"') {
-      return this.readString();
-    }
-
-    // Code block
-    if (ch === "[" && this.peek(1) === "{") {
-      return this.readCode();
-    }
-
-    // Number
-    if (/[0-9]/.test(ch) || (ch === "-" && /[0-9]/.test(this.peek(1)))) {
-      return this.readNumber();
-    }
-
-    // Identifier or keyword
-    if (/[a-zA-Z_]/.test(ch)) {
-      return this.readIdentifier();
-    }
-
-    // DAG variable name
-    if (ch === "$" && /[a-zA-Z_]/.test(this.peek(1))) {
-      return this.readDollarIdentifier();
-    }
-
-    // Bang operator
-    if (ch === "!") {
-      this.advance();
-      let op = "";
-      while (/[a-zA-Z]/.test(this.peek())) {
-        op += this.advance();
+      if (this.pos >= this.text.length) {
+        const position = this.currentPos();
+        return {
+          type: "eof",
+          value: "",
+          range: { start: position, end: this.currentPos() },
+        };
       }
-      return {
-        type: "operator",
-        value: "!" + op,
-        range: { start, end: this.currentPos() },
-      };
-    }
 
-    // Multi-character operators
-    if (ch === "#") {
+      const c = this.code();
+      const next = this.code(1);
+
+      if (c === CH_QUOTE) {
+        return this.readString();
+      }
+      if (c === CH_LBRACKET && next === CH_LBRACE) {
+        return this.readCode();
+      }
+      if (isDigit(c) || (c === CH_MINUS && isDigit(next))) {
+        return this.readNumber();
+      }
+      if (isIdentifierStart(c)) {
+        return this.readWord("identifier", 1);
+      }
+      // DAG variable name
+      if (c === CH_DOLLAR && isIdentifierStart(next)) {
+        return this.readWord("identifier", 2);
+      }
+      // Bang operator
+      if (c === CH_BANG) {
+        const start = this.currentPos();
+        let end = this.pos + 1;
+        while (isLetter(this.text.charCodeAt(end))) end++;
+        const value = this.text.slice(this.pos, end);
+        this.advanceInLine(end);
+        return this.token("operator", value, start);
+      }
+      if (c === CH_HASH || c === CH_MINUS || PUNCTUATION_CODES.has(c)) {
+        const start = this.currentPos();
+        const value = this.text[this.pos];
+        this.advanceInLine(this.pos + 1);
+        return this.token(
+          c === CH_HASH || c === CH_MINUS ? "operator" : "punctuation",
+          value,
+          start,
+        );
+      }
+
+      // Unknown - skip
       this.advance();
-      return {
-        type: "operator",
-        value: "#",
-        range: { start, end: this.currentPos() },
-      };
     }
-
-    if (ch === "-") {
-      this.advance();
-      return {
-        type: "operator",
-        value: "-",
-        range: { start, end: this.currentPos() },
-      };
-    }
-
-    // Punctuation
-    const punctuation = "{}[]()<>:;,=.";
-    if (punctuation.includes(ch)) {
-      this.advance();
-      return {
-        type: "punctuation",
-        value: ch,
-        range: { start, end: this.currentPos() },
-      };
-    }
-
-    // Unknown - skip
-    this.advance();
-    return this.nextToken();
   }
 
   tokenize(): Token[] {

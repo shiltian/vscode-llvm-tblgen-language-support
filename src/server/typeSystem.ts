@@ -56,6 +56,7 @@ export interface ClassInfo {
   arguments: ArgumentInfo[]; // Template arguments
   fields: Map<string, FieldInfo>; // Fields defined in this class (not inherited)
   allFields?: Map<string, FieldInfo>; // Cached: all fields including inherited
+  allFieldsGeneration?: number; // TypeSystem generation the cache was built in
   isForwardDeclaration: boolean; // true for "class Foo;" without body
 }
 
@@ -105,6 +106,8 @@ export class TypeSystem {
   // File URI -> classes defined in that file
   private fileClasses: Map<string, Set<string>> = new Map();
 
+  private generation = 0;
+
   /**
    * Clear all type information
    */
@@ -148,14 +151,12 @@ export class TypeSystem {
     }
     this.fileClasses.get(info.uri)!.add(info.name);
 
-    // Invalidate cached allFields for this class and all subclasses
     this.invalidateFieldCaches();
   }
 
+  /** Bumping the generation lazily invalidates every cached allFields. */
   invalidateFieldCaches(): void {
-    for (const classInfo of this.classes.values()) {
-      classInfo.allFields = undefined;
-    }
+    this.generation++;
   }
 
   /**
@@ -182,7 +183,10 @@ export class TypeSystem {
     }
 
     // Return cached if available
-    if (classInfo.allFields) {
+    if (
+      classInfo.allFields &&
+      classInfo.allFieldsGeneration === this.generation
+    ) {
       return classInfo.allFields;
     }
 
@@ -204,6 +208,7 @@ export class TypeSystem {
 
     // Cache the result
     classInfo.allFields = allFields;
+    classInfo.allFieldsGeneration = this.generation;
     return allFields;
   }
 

@@ -28,6 +28,7 @@ export class IncludeGraph {
 
   // Include lookup cache keyed by include name, including directory, and include paths.
   private includeResolutionCache: Map<string, string | undefined> = new Map();
+  private includePathsKeys: WeakMap<string[], string> = new WeakMap();
   private fileContentOverrides: Map<string, string> = new Map();
 
   private includeNameCacheHits = 0;
@@ -48,14 +49,19 @@ export class IncludeGraph {
   /**
    * Initialize the include graph from compile commands
    */
-  initialize(rootFileMap: Map<string, string[]>): void {
+  initialize(
+    rootFileMap: Map<string, string[]>,
+    options: { keepFileCaches?: boolean } = {},
+  ): void {
     this.rootFiles = new Map(rootFileMap);
     this.forwardIncludes.clear();
     this.reverseIncludes.clear();
     this.fileToRoot.clear();
     this.visibleFilesCache.clear();
-    this.includeNamesCache.clear();
-    this.includeResolutionCache.clear();
+    if (!options.keepFileCaches) {
+      this.includeNamesCache.clear();
+      this.includeResolutionCache.clear();
+    }
     this.includeNameCacheHits = 0;
     this.includeNameCacheMisses = 0;
     this.includeResolutionCacheHits = 0;
@@ -79,8 +85,34 @@ export class IncludeGraph {
     );
   }
 
+  /**
+   * Rebuild the graph structure. Per-file include names and include
+   * resolutions stay cached; stale entries are dropped by invalidateFile.
+   */
   rebuild(): void {
-    this.initialize(this.rootFiles);
+    this.initialize(this.rootFiles, { keepFileCaches: true });
+  }
+
+  /**
+   * Use an open document's text for its includes. Returns true if the graph
+   * must be rebuilt because the includes of a file in the graph changed.
+   */
+  updateFileContent(filePath: string, content: string): boolean {
+    const normalizedPath = path.normalize(filePath);
+    this.fileContentOverrides.set(normalizedPath, content);
+    const next = extractIncludeNames(content);
+    const previous = this.includeNamesCache.get(normalizedPath);
+    this.includeNamesCache.set(normalizedPath, next);
+    if (previous) {
+      return (
+        previous.length !== next.length ||
+        previous.some((name, i) => name !== next[i])
+      );
+    }
+    return (
+      this.rootFiles.has(normalizedPath) ||
+      this.reverseIncludes.has(normalizedPath)
+    );
   }
 
   setFileContentOverride(filePath: string, content: string): void {
@@ -202,11 +234,12 @@ export class IncludeGraph {
     includePaths: string[],
   ): string | undefined {
     const fromDir = path.dirname(fromFile);
-    const cacheKey = [
-      includeName,
-      fromDir,
-      ...includePaths.map((p) => path.normalize(p)),
-    ].join("\0");
+    let includePathsKey = this.includePathsKeys.get(includePaths);
+    if (includePathsKey === undefined) {
+      includePathsKey = includePaths.map((p) => path.normalize(p)).join("\0");
+      this.includePathsKeys.set(includePaths, includePathsKey);
+    }
+    const cacheKey = `${includeName}\0${fromDir}\0${includePathsKey}`;
     if (this.includeResolutionCache.has(cacheKey)) {
       this.includeResolutionCacheHits++;
       return this.includeResolutionCache.get(cacheKey);
@@ -443,59 +476,45 @@ export function extractIncludeNames(content: string): string[] {
   return includeNames;
 }
 
+/**
+ * Remove comments, keeping their newlines so line structure is preserved.
+ * String literals are kept as-is (they may contain comment markers).
+ */
 function stripComments(content: string): string {
-  let result = "";
-  let inBlockComment = false;
-  let inString = false;
-
-  for (let i = 0; i < content.length; i++) {
-    const ch = content[i];
-    const next = content[i + 1] || "";
-
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        inBlockComment = false;
-        i++;
-      } else if (ch === "\n") {
-        result += "\n";
-      }
-      continue;
-    }
-
-    if (inString) {
-      result += ch;
-      if (ch === "\\") {
-        if (i + 1 < content.length) {
-          result += content[i + 1];
-          i++;
-        }
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (ch === "/" && next === "/") {
-      while (i < content.length && content[i] !== "\n") {
-        i++;
-      }
-      if (i < content.length) {
-        result += "\n";
-      }
-      continue;
-    }
-
-    if (ch === "/" && next === "*") {
-      inBlockComment = true;
+  const parts: string[] = [];
+  let segmentStart = 0;
+  let i = 0;
+  while (i < content.length) {
+    const ch = content.charCodeAt(i);
+    if (ch === 34 /* " */) {
       i++;
-      continue;
-    }
-
-    result += ch;
-    if (ch === '"') {
-      inString = true;
+      while (i < content.length) {
+        const c = content.charCodeAt(i);
+        if (c === 92 /* \ */) {
+          i += 2;
+        } else {
+          i++;
+          if (c === 34) {
+            break;
+          }
+        }
+      }
+    } else if (ch === 47 /* / */ && content.charCodeAt(i + 1) === 47) {
+      parts.push(content.slice(segmentStart, i));
+      const newline = content.indexOf("\n", i);
+      i = newline < 0 ? content.length : newline;
+      segmentStart = i;
+    } else if (ch === 47 && content.charCodeAt(i + 1) === 42 /* * */) {
+      parts.push(content.slice(segmentStart, i));
+      const close = content.indexOf("*/", i + 2);
+      const end = close < 0 ? content.length : close + 2;
+      parts.push(content.slice(i, end).replace(/[^\n]/g, ""));
+      i = end;
+      segmentStart = i;
+    } else {
+      i++;
     }
   }
-
-  return result;
+  parts.push(content.slice(segmentStart));
+  return parts.join("");
 }
