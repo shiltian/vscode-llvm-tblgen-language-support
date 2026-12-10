@@ -30,20 +30,26 @@ import { SymbolTable, SymbolCollector } from "./symbols";
 import { IncludeGraph } from "./includeGraph";
 import { parseCompileCommands, buildRootFileMap } from "./compileCommands";
 import {
+  Expression,
   ParsedFile,
   SymbolKind,
-  FieldAccess,
-  Expression,
   MultiClassDef,
-  DefvarDef,
+  Statement,
   Symbol,
 } from "./types";
-import { TypeSystem, TypeCollector, TypeInfo } from "./typeSystem";
+import { TypeSystem, TypeCollector } from "./typeSystem";
 import {
   computeCompositeDefmSymbols,
   findDefvarInStatements,
   inferTypeFromExpression,
+  normalizeCastTypeName,
 } from "./resolutionHelpers";
+import {
+  Declaration,
+  ResolverIndex,
+  findDefinition,
+  findValueDeclaration,
+} from "./scopeResolver";
 import { filePathToUri, uriToFilePath } from "./pathUtils";
 import {
   addDeduplicatedTextEdit,
@@ -423,15 +429,23 @@ function updateMulticlassIndex(uri: string, parsed: ParsedFile): void {
   }
 
   const nextNodes: MultiClassDef[] = [];
-  for (const stmt of parsed.statements) {
-    if (stmt.type === "MultiClassDef") {
-      nextNodes.push(stmt);
-      if (!multiclassIndex.has(stmt.name.name)) {
-        multiclassIndex.set(stmt.name.name, []);
+  const collect = (statements: Statement[]) => {
+    for (const stmt of statements) {
+      if (stmt.type === "MultiClassDef") {
+        nextNodes.push(stmt);
+        if (!multiclassIndex.has(stmt.name.name)) {
+          multiclassIndex.set(stmt.name.name, []);
+        }
+        multiclassIndex.get(stmt.name.name)!.push(stmt);
+      } else if (stmt.type === "LetStatement") {
+        collect(stmt.body);
+      } else if (stmt.type === "IfStatement") {
+        collect(stmt.thenBody);
+        collect(stmt.elseBody);
       }
-      multiclassIndex.get(stmt.name.name)!.push(stmt);
     }
-  }
+  };
+  collect(parsed.statements);
 
   if (nextNodes.length > 0) {
     fileMulticlassNodes.set(uri, nextNodes);
@@ -619,8 +633,6 @@ connection.onDefinition(
 
     const uri = params.textDocument.uri;
     const filePath = uriToFilePath(uri);
-    const line = params.position.line;
-    const character = params.position.character;
 
     // Check if we have compile commands
     if (!includeGraph.hasRootFiles()) {
@@ -652,121 +664,92 @@ connection.onDefinition(
     const doc = documents.get(uri);
     if (!doc) return null;
 
+    const word = getWordAtPosition(doc, params.position);
+    if (!word) return null;
+
+    const index = createResolverIndex(getVisibleUris(visibleFiles));
+    const parsed = parsedFiles.get(uri);
+
     // Check if we're in a field access context (e.g., X.field)
     if (isFieldAccessContext(doc, params.position)) {
-      return resolveFieldAccessDefinition(
-        doc,
-        params.position,
-        uri,
-        visibleFiles,
-      );
+      return resolveFieldAccessDefinition(doc, params.position, parsed, index);
     }
 
-    // Find what symbol is at this position
-    const symbolInfo = symbolTable.getSymbolAtPosition(uri, line, character);
-
-    let symbolName: string | undefined;
-    let symbolScope: string | undefined;
-
-    if (symbolInfo) {
-      symbolName = symbolInfo.name;
-      symbolScope = symbolInfo.scope;
-    } else {
-      const word = getWordAtPosition(doc, params.position);
-      if (!word) return null;
-
-      symbolName = word;
-    }
-
-    // Search for definition only in visible files
-    const visibleUris = new Set(visibleFiles.map((f) => filePathToUri(f)));
-
-    sendLog(
-      `Looking for '${symbolName}' (scope: ${symbolScope || "none"}) in ${visibleFiles.length} visible files`,
-    );
-
-    const parsed = parsedFiles.get(uri);
-    const containingScope = parsed
-      ? findScopeAtPosition(parsed, params.position)
+    const declaration = parsed
+      ? findDefinition(parsed, params.position, word, index)
       : undefined;
-
-    // First, try to resolve as a field in the current class hierarchy
-    // This handles both:
-    // 1. "let X = ..." where X is defined in a parent class
-    // 2. References to fields like "X" that are defined in parent classes
-    if (containingScope) {
-      const fieldDef = resolveLetBindingTarget(
-        symbolName,
-        containingScope,
-        visibleUris,
-      );
-      if (fieldDef) {
-        sendLog(
-          `'${symbolName}' resolved to field definition in ${path.basename(fieldDef.uri)}`,
-        );
-        return fieldDef;
-      }
+    if (!declaration) {
+      sendLog(`Definition not found for '${word}'`);
+      return null;
     }
-
-    // Try scoped lookup (for template args, local variables, etc.)
-    if (symbolScope) {
-      const def = symbolTable.findDefinition(symbolName, symbolScope);
-      if (def && visibleUris.has(def.location.uri)) {
-        sendLog(
-          `Found scoped definition (${def.kind}) in ${path.basename(def.location.uri)}`,
-        );
-        return {
-          uri: def.location.uri,
-          range: def.location.range,
-        };
-      }
-    }
-
-    // Global lookup - but be careful about what we return
-    // - letBinding: only valid in scoped lookup above
-    // - field: only valid if we're not in a class scope (otherwise it should have been found via type system)
-    // - class, def, defm, multiclass, defset, defvar: these are valid global definitions
-    const allDefs = symbolTable.findAllDefinitions(symbolName);
-
-    // If we're in a class scope, don't return fields from unrelated classes
-    // Fields should have been found via the type system (parent class chain)
-    const isInClassScope =
-      containingScope &&
-      (containingScope.startsWith("class:") ||
-        containingScope.startsWith("def:") ||
-        containingScope.startsWith("multiclass:"));
-
-    const validDefs = allDefs.filter((d) => {
-      // Never return letBinding from broad global lookup
-      if (d.kind === "letBinding") return false;
-      // If we're in a class scope, don't return random fields from other classes
-      // They should have been found via type system lookup
-      if (isInClassScope && d.kind === "field") return false;
-      return true;
-    });
-
     sendLog(
-      `Found ${validDefs.length} valid definitions for '${symbolName}' (filtered ${allDefs.length - validDefs.length} invalid)`,
+      `'${word}' resolved to ${declaration.kind} in ${path.basename(declaration.location.uri)}`,
     );
-
-    for (const def of validDefs) {
-      if (visibleUris.has(def.location.uri)) {
-        sendLog(
-          `Found definition (${def.kind}) in visible file ${path.basename(def.location.uri)}`,
-        );
-        return {
-          uri: def.location.uri,
-          range: def.location.range,
-        };
-      }
-    }
-
-    sendLog(
-      `Definition not found for '${symbolName}' in ${visibleFiles.length} visible files`,
-    );
-    return null;
+    return declaration.location;
   },
 );
+
+// Visible files -> their URIs. The include graph returns the same array until
+// it is rebuilt.
+const visibleUriSets = new WeakMap<string[], Set<string>>();
+
+function getVisibleUris(visibleFiles: string[]): Set<string> {
+  let uris = visibleUriSets.get(visibleFiles);
+  if (!uris) {
+    uris = new Set(visibleFiles.map((f) => filePathToUri(f)));
+    visibleUriSets.set(visibleFiles, uris);
+  }
+  return uris;
+}
+
+/** Defs, defm-generated records, defsets and top-level defvars. */
+function isGlobalValue(symbol: Symbol): boolean {
+  switch (symbol.kind) {
+    case "def":
+    case "defm":
+    case "defset":
+      return !symbol.inMulticlass;
+    case "defvar":
+      return symbol.scope === undefined;
+    default:
+      return false;
+  }
+}
+
+function createResolverIndex(visibleUris: Set<string>): ResolverIndex {
+  const findVisible = (name: string, predicate: (s: Symbol) => boolean) =>
+    symbolTable.findFirstDefinition(
+      name,
+      (s) => visibleUris.has(s.location.uri) && predicate(s),
+    );
+
+  return {
+    findClass: (name) => findVisible(name, (s) => s.kind === "class")?.location,
+    findMulticlass: (name) => {
+      const symbol = findVisible(name, (s) => s.kind === "multiclass");
+      const node = symbol
+        ? fileMulticlassNodes
+            .get(symbol.location.uri)
+            ?.find((n) => n.name.name === name)
+        : undefined;
+      return symbol && node ? { location: symbol.location, node } : undefined;
+    },
+    findField: (className, fieldName) => {
+      const field = typeSystem.findFieldDefinition(className, fieldName);
+      if (!field || !visibleUris.has(field.location.uri)) {
+        return undefined;
+      }
+      return {
+        location: field.location,
+        className: field.type.kind === "class" ? field.type.name : undefined,
+      };
+    },
+    findGlobal: (name) => {
+      const symbol = findVisible(name, isGlobalValue);
+      return symbol && { location: symbol.location, symbolKind: symbol.kind };
+    },
+  };
+}
 
 // Hover - placeholder for future type information display
 connection.onHover(async (_params: HoverParams): Promise<Hover | null> => {
@@ -774,482 +757,194 @@ connection.onHover(async (_params: HoverParams): Promise<Hover | null> => {
   return null;
 });
 
+const IDENTIFIER_CHAR = /[a-zA-Z0-9_]/;
+
 /**
- * Resolve a field access expression to its definition.
- * Handles both simple field access (X.field) and class instantiation field access (ClassName<args>.field).
+ * Resolve the field of a field access to its declaration. The object can be
+ * a name (`x.f`), a chain (`x.y.f`), `Class<...>.f` or `!cast<Class>(...).f`.
  */
 function resolveFieldAccessDefinition(
   doc: TextDocument,
   position: LSPPosition,
-  uri: string,
-  visibleFiles: string[],
+  parsed: ParsedFile | undefined,
+  index: ResolverIndex,
 ): Location | null {
   const text = doc.getText();
   const offset = doc.offsetAt(position);
 
-  // Find the word at cursor (the field name)
-  let fieldEnd = offset;
-  while (fieldEnd < text.length && /[a-zA-Z0-9_]/.test(text[fieldEnd])) {
-    fieldEnd++;
-  }
-
   let fieldStart = offset;
-  while (fieldStart > 0 && /[a-zA-Z0-9_]/.test(text[fieldStart - 1])) {
+  while (fieldStart > 0 && IDENTIFIER_CHAR.test(text[fieldStart - 1])) {
     fieldStart--;
   }
-
+  let fieldEnd = offset;
+  while (fieldEnd < text.length && IDENTIFIER_CHAR.test(text[fieldEnd])) {
+    fieldEnd++;
+  }
   const fieldName = text.substring(fieldStart, fieldEnd);
-  if (!fieldName) {
-    sendLog("Field access: could not extract field name");
+  const dot = skipWhitespaceBackward(text, fieldStart) - 1;
+  if (!fieldName || text[dot] !== ".") {
     return null;
   }
 
-  // Find the dot
-  let dotPos = fieldStart - 1;
-  while (dotPos > 0 && /\s/.test(text[dotPos])) {
-    dotPos--;
-  }
-
-  if (text[dotPos] !== ".") {
-    sendLog("Field access: dot not found");
+  const owner = ownerClassBefore(text, dot, doc, parsed, index, 0);
+  if (!owner) {
+    sendLog(`Field access: could not resolve the object of '${fieldName}'`);
     return null;
   }
-
-  // Find what's before the dot - could be identifier or ClassName<args>
-  let objEnd = dotPos;
-  while (objEnd > 0 && /\s/.test(text[objEnd - 1])) {
-    objEnd--;
-  }
-
-  let className: string | null = null;
-
-  // Check if it's a class instantiation (ends with >)
-  if (text[objEnd - 1] === ">") {
-    // Find the matching < by counting brackets
-    let bracketCount = 1;
-    let pos = objEnd - 2;
-    while (pos >= 0 && bracketCount > 0) {
-      if (text[pos] === ">") {
-        bracketCount++;
-      } else if (text[pos] === "<") {
-        bracketCount--;
-      }
-      pos--;
-    }
-
-    if (bracketCount === 0) {
-      // pos is now one before the <
-      // The < is at pos + 1
-      // The class name ends somewhere at or before pos
-
-      // Skip any whitespace between class name and <
-      let nameEnd = pos + 1; // Start just before <
-      while (nameEnd > 0 && /\s/.test(text[nameEnd - 1])) {
-        nameEnd--;
-      }
-      // Now nameEnd points to one after the last char of the class name
-
-      let nameStart = nameEnd;
-      while (nameStart > 0 && /[a-zA-Z0-9_]/.test(text[nameStart - 1])) {
-        nameStart--;
-      }
-
-      className = text.substring(nameStart, nameEnd);
-      sendLog(
-        `Field access: class instantiation ${className}<...>.${fieldName}`,
-      );
-    }
-  } else {
-    // Simple identifier
-    let objStart = objEnd;
-    while (objStart > 0 && /[a-zA-Z0-9_]/.test(text[objStart - 1])) {
-      objStart--;
-    }
-
-    className = text.substring(objStart, objEnd);
-    sendLog(`Field access: ${className}.${fieldName}`);
-  }
-
-  if (!className) {
-    sendLog("Field access: could not extract class/object name");
+  const field = index.findField(owner, fieldName);
+  if (!field) {
+    sendLog(`Field access: field '${fieldName}' not found in '${owner}'`);
     return null;
   }
+  return field.location;
+}
 
-  // Find the current scope (which class/def/multiclass we're in)
-  const parsed = parsedFiles.get(uri);
-  if (!parsed) {
-    sendLog("Field access: file not parsed");
-    return null;
+function skipWhitespaceBackward(text: string, end: number): number {
+  while (end > 0 && /\s/.test(text[end - 1])) {
+    end--;
   }
+  return end;
+}
 
-  const currentScope = findScopeAtPosition(parsed, position);
-  sendLog(`Field access: current scope = ${currentScope || "global"}`);
+function identifierStart(text: string, end: number): number {
+  let start = end;
+  while (start > 0 && IDENTIFIER_CHAR.test(text[start - 1])) {
+    start--;
+  }
+  return start;
+}
 
-  // Try to resolve the type
-  // First check if className is directly a class in the type system
-  let resolvedClassName: string | null = null;
-
-  const directClass = typeSystem.getClass(className);
-  if (directClass) {
-    // It's a class instantiation like ClassName<...>.field
-    resolvedClassName = className;
-    sendLog(`Field access: '${className}' is a class`);
-  } else {
-    // It might be a variable/argument - try to resolve its type
-    const objectType = resolveIdentifierType(className, currentScope, uri);
-    if (objectType && objectType.kind === "class") {
-      resolvedClassName = objectType.name;
-      sendLog(`Field access: '${className}' has type '${resolvedClassName}'`);
+/** Offset of the `<` or `(` matching the bracket at `close`, or -1. */
+function matchingOpenBracket(text: string, close: number): number {
+  const closing = text[close];
+  const opening = closing === ">" ? "<" : "(";
+  let depth = 0;
+  for (let i = close; i >= 0; i--) {
+    if (text[i] === closing) {
+      depth++;
+    } else if (text[i] === opening && --depth === 0) {
+      return i;
     }
   }
+  return -1;
+}
 
-  if (!resolvedClassName) {
-    sendLog(`Field access: could not resolve type of '${className}'`);
-    return null;
+/**
+ * The class or record whose fields the expression ending before the `.` at
+ * offset `dot` has.
+ */
+function ownerClassBefore(
+  text: string,
+  dot: number,
+  doc: TextDocument,
+  parsed: ParsedFile | undefined,
+  index: ResolverIndex,
+  depth: number,
+): string | undefined {
+  const end = skipWhitespaceBackward(text, dot);
+  if (end === 0 || depth > 8) {
+    return undefined;
+  }
+  const isClass = (name: string | undefined) =>
+    name !== undefined && typeSystem.getClass(name) !== undefined;
+
+  if (text[end - 1] === ">") {
+    // Class<...>.field
+    const open = matchingOpenBracket(text, end - 1);
+    if (open < 0) {
+      return undefined;
+    }
+    const nameEnd = skipWhitespaceBackward(text, open);
+    const name = text.slice(identifierStart(text, nameEnd), nameEnd);
+    return isClass(name) ? name : undefined;
   }
 
-  // Find the field in the class hierarchy
-  const fieldInfo = typeSystem.findFieldDefinition(
-    resolvedClassName,
-    fieldName,
-  );
-  if (!fieldInfo) {
-    sendLog(
-      `Field access: field '${fieldName}' not found in '${resolvedClassName}'`,
+  if (text[end - 1] === ")") {
+    // !cast<Class>(...).field
+    const open = matchingOpenBracket(text, end - 1);
+    const typeEnd = open < 0 ? 0 : skipWhitespaceBackward(text, open);
+    if (text[typeEnd - 1] !== ">") {
+      return undefined;
+    }
+    const typeOpen = matchingOpenBracket(text, typeEnd - 1);
+    const castEnd = typeOpen < 0 ? 0 : skipWhitespaceBackward(text, typeOpen);
+    if (text.slice(castEnd - 5, castEnd) !== "!cast") {
+      return undefined;
+    }
+    const name = normalizeCastTypeName(text.slice(typeOpen + 1, typeEnd - 1));
+    return isClass(name) ? name : undefined;
+  }
+
+  const start = identifierStart(text, end);
+  const name = text.slice(start, end);
+  if (!name || /^[0-9]/.test(name)) {
+    return undefined;
+  }
+
+  const beforeName = skipWhitespaceBackward(text, start);
+  if (text[beforeName - 1] === ".") {
+    // owner.name.field
+    const owner = ownerClassBefore(
+      text,
+      beforeName - 1,
+      doc,
+      parsed,
+      index,
+      depth + 1,
     );
-    return null;
+    return owner ? index.findField(owner, name)?.className : undefined;
   }
 
-  // Check if the field's location is in visible files
-  const visibleUris = new Set(visibleFiles.map((f) => filePathToUri(f)));
-  if (!visibleUris.has(fieldInfo.location.uri)) {
-    sendLog(`Field access: field definition not in visible files`);
-    return null;
+  const declaration = parsed
+    ? findValueDeclaration(parsed, doc.positionAt(start), name, index)
+    : undefined;
+  if (!declaration) {
+    return isClass(name) ? name : undefined;
   }
-
-  sendLog(
-    `Field access: found field '${fieldName}' in ${path.basename(fieldInfo.location.uri)}`,
-  );
-  return {
-    uri: fieldInfo.location.uri,
-    range: fieldInfo.location.range,
-  };
+  return classOfDeclaration(name, declaration);
 }
 
-/**
- * Find which class/def/multiclass scope contains the given position
- */
-function findScopeAtPosition(
-  parsed: ParsedFile,
-  position: LSPPosition,
-): string | undefined {
-  for (const stmt of parsed.statements) {
-    const scope = findScopeInStatement(stmt, position);
-    if (scope) {
-      return scope;
-    }
-  }
-  return undefined;
-}
-
-/**
- * For a let statement, find the first def/defm/class in its body to use for field resolution.
- * This handles "let X = Y in { def Foo : Bar; }" where X is a field defined in Bar's hierarchy.
- * Recursively searches through nested let/foreach/if statements.
- */
-function findFirstDefInLetBody(stmt: any): string | undefined {
-  // Check direct body
-  if (stmt.body) {
-    for (const bodyStmt of stmt.body) {
-      const result = findDefInStatement(bodyStmt);
-      if (result) return result;
-    }
-  }
-  // Check thenBody/elseBody for IfStatement
-  if (stmt.thenBody) {
-    for (const bodyStmt of stmt.thenBody) {
-      const result = findDefInStatement(bodyStmt);
-      if (result) return result;
-    }
-  }
-  if (stmt.elseBody) {
-    for (const bodyStmt of stmt.elseBody) {
-      const result = findDefInStatement(bodyStmt);
-      if (result) return result;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Helper to find a def/defm in a statement, recursing into nested structures.
- */
-function findDefInStatement(stmt: any): string | undefined {
-  if (stmt.type === "RecordDef" && stmt.parentClasses?.length > 0) {
-    return `class:${stmt.parentClasses[0].name.name}`;
-  }
-  if (stmt.type === "DefmDef" && stmt.parentClasses?.length > 0) {
-    return `class:${stmt.parentClasses[0].name.name}`;
-  }
-  if (stmt.type === "ClassDef" && !stmt.isForwardDeclaration) {
-    if (stmt.parentClasses?.length > 0) {
-      return `class:${stmt.parentClasses[0].name.name}`;
-    }
-    return `class:${stmt.name.name}`;
-  }
-  // Recurse into nested statements
-  if (
-    stmt.type === "LetStatement" ||
-    stmt.type === "ForeachStatement" ||
-    stmt.type === "IfStatement"
-  ) {
-    return findFirstDefInLetBody(stmt);
-  }
-  return undefined;
-}
-
-function findScopeInStatement(
-  stmt: any,
-  position: LSPPosition,
-): string | undefined {
-  // Check if position is within this statement
-  if (!isPositionInRange(position, stmt.range)) {
-    return undefined;
-  }
-
-  switch (stmt.type) {
-    case "ClassDef":
-      // Check if we're in a nested let inside the class body
-      for (const bodyStmt of stmt.body || []) {
-        if (
-          bodyStmt.type === "LetStatement" &&
-          isPositionInRange(position, bodyStmt.range)
-        ) {
-          const letScope = findScopeInStatement(bodyStmt, position);
-          if (letScope) return letScope;
-        }
-      }
-      return `class:${stmt.name.name}`;
-    case "RecordDef":
-      if (stmt.name) {
-        return `def:${stmt.name.name}`;
-      }
-      return undefined;
-    case "MultiClassDef":
-      for (const bodyStmt of stmt.body || []) {
-        if (isPositionInRange(position, bodyStmt.range)) {
-          const nested = findScopeInStatement(bodyStmt, position);
-          if (nested) {
-            return nested;
-          }
-        }
-      }
-      // Fall back to multiclass scope if not in a more specific context
-      return `multiclass:${stmt.name.name}`;
-    case "LetStatement":
-      // Check nested statements first
-      for (const bodyStmt of stmt.body || []) {
-        const nested = findScopeInStatement(bodyStmt, position);
-        if (nested) {
-          return nested;
-        }
-      }
-      // If we're in the let but not in a nested def,
-      // look at what defs are in the body to find field definitions
-      return findFirstDefInLetBody(stmt);
-    case "ForeachStatement":
-      // Check nested statements first
-      for (const bodyStmt of stmt.body || []) {
-        const nested = findScopeInStatement(bodyStmt, position);
-        if (nested) {
-          return nested;
-        }
-      }
-      return undefined;
-    case "IfStatement":
-      for (const bodyStmt of stmt.thenBody || []) {
-        const nested = findScopeInStatement(bodyStmt, position);
-        if (nested) {
-          return nested;
-        }
-      }
-      for (const bodyStmt of stmt.elseBody || []) {
-        const nested = findScopeInStatement(bodyStmt, position);
-        if (nested) {
-          return nested;
-        }
-      }
-      return undefined;
-  }
-
-  return undefined;
-}
-
-function isPositionInRange(position: LSPPosition, range: any): boolean {
-  if (position.line < range.start.line || position.line > range.end.line) {
-    return false;
-  }
-  if (
-    position.line === range.start.line &&
-    position.character < range.start.character
-  ) {
-    return false;
-  }
-  if (
-    position.line === range.end.line &&
-    position.character > range.end.character
-  ) {
-    return false;
-  }
-  return true;
-}
-
-/**
- * Resolve a let binding target - find where the field is originally defined
- * in the parent class hierarchy.
- *
- * For example: let X = value in a class that inherits from a parent,
- * X might be defined in the parent class.
- */
-function resolveLetBindingTarget(
-  fieldName: string,
-  scope: string,
-  visibleUris: Set<string>,
-): Location | null {
-  const scopeParts = scope.split(":");
-  if (scopeParts.length !== 2) {
-    return null;
-  }
-
-  const [scopeKind, scopeName] = scopeParts;
-  if (
-    scopeKind !== "class" &&
-    scopeKind !== "def" &&
-    scopeKind !== "multiclass"
-  ) {
-    return null;
-  }
-
-  // Get the class/def info
-  const classInfo = typeSystem.getClass(scopeName);
-  if (!classInfo) {
-    sendLog(`Let binding: class '${scopeName}' not found in type system`);
-    return null;
-  }
-
-  // Search for the field in this class's own fields first
-  const ownField = classInfo.fields.get(fieldName);
-  if (ownField && visibleUris.has(ownField.location.uri)) {
-    return {
-      uri: ownField.location.uri,
-      range: ownField.location.range,
-    };
-  }
-
-  // Search in parent classes
-  for (const parentName of classInfo.parentClasses) {
-    const fieldInfo = typeSystem.findFieldDefinition(parentName, fieldName);
-    if (fieldInfo && visibleUris.has(fieldInfo.location.uri)) {
-      return {
-        uri: fieldInfo.location.uri,
-        range: fieldInfo.location.range,
-      };
-    }
-  }
-
-  // The field might also be a template argument in a parent class
-  const allParents = typeSystem.getAllParentClasses(scopeName);
-  for (const parentName of allParents) {
-    const parentClass = typeSystem.getClass(parentName);
-    if (parentClass) {
-      for (const arg of parentClass.arguments) {
-        if (arg.name === fieldName && visibleUris.has(arg.location.uri)) {
-          return {
-            uri: arg.location.uri,
-            range: arg.location.range,
-          };
-        }
-      }
-    }
-  }
-
-  return null;
-}
-
-function findDefvarForSymbol(symbol: Symbol): DefvarDef | undefined {
-  const parsed = parsedFiles.get(symbol.location.uri);
-  if (!parsed) {
-    return undefined;
-  }
-
-  return findDefvarInStatements(
-    parsed.statements,
-    symbol.name,
-    symbol.location.range,
-  );
-}
-
-/**
- * Try to resolve the type of an identifier in the given scope
- */
-function resolveIdentifierType(
+/** The class or record whose fields the value `name` has. */
+function classOfDeclaration(
   name: string,
-  scope: string | undefined,
-  uri: string,
-): TypeInfo | undefined {
-  // If we have a scope (e.g., class:Foo), check for template arguments first
-  if (scope) {
-    const scopeParts = scope.split(":");
-    if (scopeParts.length === 2) {
-      const [, scopeName] = scopeParts;
-      const classInfo = typeSystem.getClass(scopeName);
-      if (classInfo) {
-        // Check template arguments
-        for (const arg of classInfo.arguments) {
-          if (arg.name === name) {
-            sendLog(
-              `Resolved '${name}' as template arg with type '${arg.type.name}'`,
-            );
-            return arg.type;
-          }
-        }
+  declaration: Declaration,
+): string | undefined {
+  switch (declaration.kind) {
+    case "field":
+    case "templateArg":
+      return declaration.className;
+    case "defvar":
+      return classOfExpression(declaration.value);
+    case "global": {
+      if (declaration.symbolKind === "defset") {
+        return undefined;
       }
-    }
-  }
-
-  // Check if it's a class/def
-  const classInfo = typeSystem.getClass(name);
-  if (classInfo) {
-    // The identifier refers to a class/def directly
-    // When accessing a field on a class name, we're accessing static fields
-    return { kind: "class", name: name };
-  }
-
-  // Check global symbols for defvar that might have a type
-  const symbol = symbolTable.findDefinition(name, scope);
-  if (symbol) {
-    if (symbol.kind === "defvar") {
-      const defvarStmt = findDefvarForSymbol(symbol);
-      if (defvarStmt) {
-        const inferredType = inferTypeFromExpression(
-          defvarStmt.value,
-          (className: string) => typeSystem.getClass(className) !== undefined,
-        );
-        if (inferredType) {
-          sendLog(`Resolved '${name}' via !cast to '${inferredType.name}'`);
-          return inferredType;
-        }
+      if (declaration.symbolKind !== "defvar") {
+        // A record has its own fields and those of its classes.
+        return name;
       }
-      sendLog(`Found defvar '${name}' but could not infer initializer type`);
-    } else if (symbol.kind === "templateArg") {
-      // Template arg - already handled above
-    } else if (symbol.kind === "def" || symbol.kind === "defm") {
-      // This is a def/defm, its type is its name
-      return { kind: "class", name: symbol.name };
+      const parsed = parsedFiles.get(declaration.location.uri);
+      const defvar = parsed
+        ? findDefvarInStatements(
+            parsed.statements,
+            name,
+            declaration.location.range,
+          )
+        : undefined;
+      return defvar ? classOfExpression(defvar.value) : undefined;
     }
+    default:
+      return undefined;
   }
+}
 
-  return undefined;
+/** The class of `Class<...>` and `!cast<Class>(...)` values. */
+function classOfExpression(expression: Expression): string | undefined {
+  const hasClass = (name: string) => typeSystem.getClass(name) !== undefined;
+  if (expression.type === "ClassRef") {
+    return hasClass(expression.name.name) ? expression.name.name : undefined;
+  }
+  return inferTypeFromExpression(expression, hasClass)?.name;
 }
 
 // Prepare Rename

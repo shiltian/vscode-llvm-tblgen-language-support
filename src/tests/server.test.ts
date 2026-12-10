@@ -159,6 +159,49 @@ test("diagnostics are published only for open documents", async () => {
   );
 });
 
+test("definitions follow TableGen scoping and generated names", async () => {
+  const main = `class Inst<Profile P> {
+  int A = P.Num;
+  int B = P.D.Size;
+  int C = !cast<Profile>("P").Num;
+}
+defm FeatureX : AMDGPUFeature;
+defvar L = [HasFeatureX, sub2];
+def Y { string N = "pre"#P; }
+`;
+  await withServer(
+    {
+      "Root.td": 'include "Base.td"\ninclude "Main.td"\n',
+      "Base.td": `class Desc { int Size = 0; }
+class Profile { Desc D = ?; int Num = 1; }
+def P : Profile;
+multiclass AMDGPUFeature { def Has#NAME; }
+foreach Index = 0...3 in def sub#Index;
+`,
+      "Main.td": main,
+    },
+    async (client, dir) => {
+      const file = path.join(dir, "Main.td");
+      const lines = main.split("\n");
+      const at = (line: number, word: string) =>
+        definition(client, file, line, lines[line].indexOf(word));
+      openDocument(client, file);
+
+      // The template argument, not the def of the same name.
+      assert.deepEqual(await at(1, "P."), { file: "Main.td", line: 0 });
+      assert.deepEqual(await at(2, "Size"), { file: "Base.td", line: 0 });
+      assert.deepEqual(await at(3, "Num"), { file: "Base.td", line: 1 });
+      assert.deepEqual(await at(6, "HasFeatureX"), {
+        file: "Main.td",
+        line: 5,
+      });
+      assert.deepEqual(await at(6, "sub2"), { file: "Base.td", line: 4 });
+      // A name after # that is not a local is a string.
+      assert.equal(await at(7, "P;"), null);
+    },
+  );
+});
+
 test("a watched file change re-indexes only that file", async () => {
   await withServer(
     {

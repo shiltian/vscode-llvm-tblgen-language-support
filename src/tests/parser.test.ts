@@ -576,3 +576,51 @@ foreach Type = ["I", "U"] in
   assert.equal(parsed.errors.length, 0);
   assert.equal(parsed.statements.length, 7);
 });
+
+test("marks identifiers after # as parsed in name mode", () => {
+  const parsed = parse('defvar S = A#B#"x"#K<1>.N#!cast<string>(C);');
+
+  assert.equal(parsed.errors.length, 0);
+  const defvar = parsed.statements[0];
+  assert.equal(defvar.type, "DefvarDef");
+  assert.equal(defvar.value.type, "RawExpr");
+  const modes = defvar.value.identifiers.map(
+    (id) => `${id.name}:${id.nameMode === true}`,
+  );
+  assert.deepEqual(modes, [
+    "A:false",
+    "B:true",
+    "K:false",
+    "N:false",
+    "C:false",
+  ]);
+});
+
+test("keeps the identifiers of pasted def and defm names", () => {
+  const parsed = parse(`
+def Plain : Base;
+foreach I = [1] in
+  def sub#I#!cast<string>(C) : Base;
+defm Gen.Suffix#X : M;
+`);
+
+  assert.equal(parsed.errors.length, 0);
+  const [plain, loop, defm] = parsed.statements;
+  assert.equal(plain.type, "RecordDef");
+  assert.equal(plain.nameParts, undefined);
+
+  assert.equal(loop.type, "ForeachStatement");
+  const def = loop.body[0];
+  assert.equal(def.type, "RecordDef");
+  assert.equal(def.name?.name, "sub#I#!cast<string>(C)");
+  assert.deepEqual(
+    def.nameParts?.map((id) => `${id.name}:${id.nameMode === true}`),
+    ["sub:true", "I:true", "C:false"],
+  );
+
+  assert.equal(defm.type, "DefmDef");
+  assert.deepEqual(
+    defm.nameParts?.map((id) => `${id.name}:${id.nameMode === true}`),
+    ["Gen:true", "Suffix:false", "X:true"],
+  );
+});

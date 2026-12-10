@@ -163,6 +163,70 @@ if Cond then {
   assert.deepEqual(names, ["LDef_x", "FDef_x", "TDef_x", "EDef_x"]);
 });
 
+function compositeNames(source: string): string[] {
+  const parsed = parseTableGen(source, "file:///composite_names.td");
+  return computeCompositeDefmSymbols(
+    parsed.statements,
+    parsed.uri,
+    buildMulticlassFinder(parsed),
+  ).map((s) => s.name);
+}
+
+test("computeCompositeDefmSymbols places NAME in generated names", () => {
+  const names = compositeNames(`
+multiclass A {
+  def NAME : Base;
+  def Has#NAME : Base;
+  def NAME#"_x" : Base;
+  def _y : Base;
+}
+defm Z : A;
+`);
+  assert.deepEqual(names, ["HasZ", "Z", "Z_x", "Z_y"]);
+});
+
+test("computeCompositeDefmSymbols expands foreach in multiclass bodies", () => {
+  const names = compositeNames(`
+multiclass A<string Arg> {
+  foreach kind = ["a", "b"] in
+    def NAME#"_"#kind : Base;
+  foreach I = 0...1 in {
+    defvar V = I;
+    def _v#V : Base;
+  }
+  def _#Arg : Base;
+}
+defm Z : A<"c">;
+`);
+  assert.deepEqual(names, ["Z_a", "Z_b"]);
+});
+
+test("computeCompositeDefmSymbols composes names of nested defms", () => {
+  const names = compositeNames(`
+multiclass Inner {
+  def Has#NAME : Base;
+  def NAME#_x : Base;
+}
+multiclass Outer {
+  defm _n : Inner;
+  defm Pre#NAME : Inner;
+}
+defm Z : Outer;
+`);
+  assert.deepEqual(names, ["HasPreZ", "HasZ_n", "PreZ_x", "Z_n_x"]);
+});
+
+test("computeCompositeDefmSymbols evaluates pasted defm names", () => {
+  const names = compositeNames(`
+multiclass A {
+  def _x : Base;
+}
+foreach I = [1, 2] in
+  defm X#I : A;
+`);
+  assert.deepEqual(names, ["X1_x", "X2_x"]);
+});
+
 test("computeCompositeDefmSymbols is cycle-safe for recursive multiclass inheritance", () => {
   const parsed = parseTableGen(
     `

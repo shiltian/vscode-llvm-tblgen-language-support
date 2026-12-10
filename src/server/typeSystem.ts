@@ -100,11 +100,14 @@ export function parseTypeString(typeStr: string): TypeInfo {
  * The TableGen Type System
  */
 export class TypeSystem {
-  // All known classes (by name)
+  // Classes, records (def/defm) and multiclasses are separate namespaces in
+  // TableGen, so a multiclass may share its name with a class.
   private classes: Map<string, ClassInfo> = new Map();
+  private records: Map<string, ClassInfo> = new Map();
+  private multiclasses: Map<string, ClassInfo> = new Map();
 
-  // File URI -> classes defined in that file
-  private fileClasses: Map<string, Set<string>> = new Map();
+  // File URI -> entries defined in that file
+  private fileClasses: Map<string, ClassInfo[]> = new Map();
 
   private generation = 0;
 
@@ -113,6 +116,8 @@ export class TypeSystem {
    */
   clear(): void {
     this.classes.clear();
+    this.records.clear();
+    this.multiclasses.clear();
     this.fileClasses.clear();
   }
 
@@ -120,10 +125,13 @@ export class TypeSystem {
    * Clear type information for a specific file
    */
   clearFile(uri: string): void {
-    const classNames = this.fileClasses.get(uri);
-    if (classNames) {
-      for (const name of classNames) {
-        this.classes.delete(name);
+    const entries = this.fileClasses.get(uri);
+    if (entries) {
+      for (const info of entries) {
+        const namespace = this.namespaceOf(info);
+        if (namespace.get(info.name) === info) {
+          namespace.delete(info.name);
+        }
       }
       this.fileClasses.delete(uri);
       this.invalidateFieldCaches();
@@ -134,8 +142,9 @@ export class TypeSystem {
    * Add a class to the type system
    */
   addClass(info: ClassInfo): void {
+    const namespace = this.namespaceOf(info);
     // If we already have this class, prefer definition over forward declaration
-    const existing = this.classes.get(info.name);
+    const existing = namespace.get(info.name);
     if (existing) {
       // If existing is a definition and new is a forward declaration, keep existing
       if (!existing.isForwardDeclaration && info.isForwardDeclaration) {
@@ -144,14 +153,25 @@ export class TypeSystem {
       // Otherwise, new one takes precedence (either new is definition, or both are same kind)
     }
 
-    this.classes.set(info.name, info);
+    namespace.set(info.name, info);
 
     if (!this.fileClasses.has(info.uri)) {
-      this.fileClasses.set(info.uri, new Set());
+      this.fileClasses.set(info.uri, []);
     }
-    this.fileClasses.get(info.uri)!.add(info.name);
+    this.fileClasses.get(info.uri)!.push(info);
 
     this.invalidateFieldCaches();
+  }
+
+  private namespaceOf(info: ClassInfo): Map<string, ClassInfo> {
+    switch (info.kind) {
+      case "class":
+        return this.classes;
+      case "multiclass":
+        return this.multiclasses;
+      default:
+        return this.records;
+    }
   }
 
   /** Bumping the generation lazily invalidates every cached allFields. */
@@ -160,24 +180,39 @@ export class TypeSystem {
   }
 
   /**
-   * Get a class by name
+   * Get a class by name, or else a def/defm or multiclass of that name.
    */
   getClass(name: string): ClassInfo | undefined {
-    return this.classes.get(name);
+    return (
+      this.classes.get(name) ??
+      this.records.get(name) ??
+      this.multiclasses.get(name)
+    );
   }
 
   /**
-   * Get all classes
+   * Get a multiclass by name
+   */
+  getMulticlass(name: string): ClassInfo | undefined {
+    return this.multiclasses.get(name);
+  }
+
+  /**
+   * Get all classes, records and multiclasses
    */
   getAllClasses(): ClassInfo[] {
-    return Array.from(this.classes.values());
+    return [
+      ...this.classes.values(),
+      ...this.records.values(),
+      ...this.multiclasses.values(),
+    ];
   }
 
   /**
    * Get all fields for a class, including inherited fields
    */
   getAllFields(className: string): Map<string, FieldInfo> {
-    const classInfo = this.classes.get(className);
+    const classInfo = this.getClass(className);
     if (!classInfo) {
       return new Map();
     }
@@ -219,7 +254,7 @@ export class TypeSystem {
     className: string,
     fieldName: string,
   ): FieldInfo | undefined {
-    const classInfo = this.classes.get(className);
+    const classInfo = this.getClass(className);
     if (!classInfo) {
       return undefined;
     }
@@ -272,7 +307,7 @@ export class TypeSystem {
    * Get the type of an argument in a class
    */
   getArgumentType(className: string, argName: string): TypeInfo | undefined {
-    const classInfo = this.classes.get(className);
+    const classInfo = this.getClass(className);
     if (!classInfo) {
       return undefined;
     }
@@ -295,7 +330,7 @@ export class TypeSystem {
     className: string,
     argName: string,
   ): Location | undefined {
-    const classInfo = this.classes.get(className);
+    const classInfo = this.getClass(className);
     if (!classInfo) {
       return undefined;
     }
@@ -313,7 +348,7 @@ export class TypeSystem {
    * Check if a class inherits from another class (directly or indirectly)
    */
   inheritsFrom(className: string, parentName: string): boolean {
-    const classInfo = this.classes.get(className);
+    const classInfo = this.getClass(className);
     if (!classInfo) {
       return false;
     }
@@ -341,7 +376,7 @@ export class TypeSystem {
     const visited = new Set<string>();
 
     const collect = (name: string) => {
-      const classInfo = this.classes.get(name);
+      const classInfo = this.getClass(name);
       if (!classInfo || visited.has(name)) {
         return;
       }

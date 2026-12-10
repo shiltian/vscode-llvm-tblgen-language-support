@@ -25,6 +25,9 @@ export interface ASTNode {
 export interface Identifier extends ASTNode {
   type: "Identifier";
   name: string;
+  // Parsed in name mode (after `#`, or in a def name): a string unless it
+  // names a local variable.
+  nameMode?: boolean;
 }
 
 // Template argument: <type name, type name, ...>
@@ -56,6 +59,7 @@ export interface ClassRef extends ASTNode {
 export interface RecordDef extends ASTNode {
   type: "RecordDef";
   name: Identifier | null; // null for anonymous defs
+  nameParts?: Identifier[]; // Identifiers in a pasted name
   parentClasses: ClassRef[];
   body: Statement[];
 }
@@ -73,6 +77,7 @@ export interface MultiClassDef extends ASTNode {
 export interface DefmDef extends ASTNode {
   type: "DefmDef";
   name: Identifier | null;
+  nameParts?: Identifier[]; // Identifiers in a pasted name
   parentClasses: ClassRef[];
 }
 
@@ -273,6 +278,7 @@ export interface Symbol {
   scope?: string; // For scoped symbols, the containing scope identifier
   isForwardDeclaration?: boolean; // For class forward declarations
   isSynthetic?: boolean; // For generated symbols without an independent source range
+  inMulticlass?: boolean; // For defs/defms that only exist when a defm instantiates their multiclass
 }
 
 export interface SymbolReference {

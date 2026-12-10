@@ -15,11 +15,18 @@ import {
   FieldDef,
   LetStatement,
   ForeachStatement,
+  IfStatement,
   TemplateArg,
   Expression,
   Identifier,
   ClassRef,
 } from "./types";
+import {
+  NAME_MARKER,
+  NameBindings,
+  evaluateName,
+  withIterator,
+} from "./nameEvaluation";
 
 export class SymbolTable {
   // Global symbols indexed by name
@@ -187,6 +194,27 @@ export class SymbolTable {
     return results;
   }
 
+  /**
+   * The first symbol with this name that matches the predicate, preferring
+   * definitions over forward declarations.
+   */
+  findFirstDefinition(
+    name: string,
+    predicate: (symbol: Symbol) => boolean,
+  ): Symbol | undefined {
+    let forwardDeclaration: Symbol | undefined;
+    for (const symbol of this.symbolsByName.get(name) || []) {
+      if (!predicate(symbol)) {
+        continue;
+      }
+      if (!symbol.isForwardDeclaration) {
+        return symbol;
+      }
+      forwardDeclaration ??= symbol;
+    }
+    return forwardDeclaration;
+  }
+
   findReferences(name: string): SymbolReference[] {
     return [...(this.referencesByName.get(name) || [])];
   }
@@ -304,6 +332,10 @@ export class SymbolCollector {
   private symbolTable: SymbolTable;
   private uri: string;
   private currentScope: string | undefined;
+  private multiclassDepth = 0;
+  private nameBindings: NameBindings = new Map();
+  // Defvars of the current body go into a copy of the enclosing bindings.
+  private bodyBindings: Map<string, readonly string[] | undefined> | undefined;
 
   constructor(symbolTable: SymbolTable, uri: string) {
     this.symbolTable = symbolTable;
@@ -311,9 +343,18 @@ export class SymbolCollector {
   }
 
   collect(file: ParsedFile): void {
-    for (const stmt of file.statements) {
+    this.collectBody(file.statements);
+  }
+
+  private collectBody(body: Statement[]): void {
+    const nameBindings = this.nameBindings;
+    const bodyBindings = this.bodyBindings;
+    this.bodyBindings = undefined;
+    for (const stmt of body) {
       this.collectStatement(stmt);
     }
+    this.nameBindings = nameBindings;
+    this.bodyBindings = bodyBindings;
   }
 
   private collectStatement(stmt: Statement): void {
@@ -344,6 +385,9 @@ export class SymbolCollector {
         break;
       case "ForeachStatement":
         this.collectForeach(stmt);
+        break;
+      case "IfStatement":
+        this.collectIf(stmt);
         break;
     }
   }
@@ -380,9 +424,7 @@ export class SymbolCollector {
     }
 
     // Collect body
-    for (const bodyStmt of stmt.body) {
-      this.collectStatement(bodyStmt);
-    }
+    this.collectBody(stmt.body);
 
     this.currentScope = previousScope;
   }
@@ -393,7 +435,9 @@ export class SymbolCollector {
         name: stmt.name.name,
         kind: "def",
         location: { uri: this.uri, range: stmt.name.range },
+        ...this.multiclassMembership(),
       });
+      this.collectGeneratedNames(stmt.name);
 
       const previousScope = this.currentScope;
       this.currentScope = `def:${stmt.name.name}`;
@@ -402,9 +446,7 @@ export class SymbolCollector {
         this.collectClassRef(parent);
       }
 
-      for (const bodyStmt of stmt.body) {
-        this.collectStatement(bodyStmt);
-      }
+      this.collectBody(stmt.body);
 
       this.currentScope = previousScope;
     } else {
@@ -412,8 +454,26 @@ export class SymbolCollector {
       for (const parent of stmt.parentClasses) {
         this.collectClassRef(parent);
       }
-      for (const bodyStmt of stmt.body) {
-        this.collectStatement(bodyStmt);
+      this.collectBody(stmt.body);
+    }
+  }
+
+  /** The records a pasted def name such as `sub#Index` in a foreach generates. */
+  private collectGeneratedNames(name: Identifier): void {
+    if (
+      this.multiclassDepth > 0 ||
+      (!name.name.includes("#") && !this.nameBindings.has(name.name))
+    ) {
+      return;
+    }
+    for (const generated of evaluateName(name.name, this.nameBindings) ?? []) {
+      if (generated !== name.name && !generated.includes(NAME_MARKER)) {
+        this.symbolTable.addSymbol({
+          name: generated,
+          kind: "def",
+          location: { uri: this.uri, range: name.range },
+          isSynthetic: true,
+        });
       }
     }
   }
@@ -444,11 +504,15 @@ export class SymbolCollector {
       this.collectClassRef(parent);
     }
 
-    for (const bodyStmt of stmt.body) {
-      this.collectStatement(bodyStmt);
-    }
+    this.multiclassDepth++;
+    this.collectBody(stmt.body);
+    this.multiclassDepth--;
 
     this.currentScope = previousScope;
+  }
+
+  private multiclassMembership(): { inMulticlass?: boolean } {
+    return this.multiclassDepth > 0 ? { inMulticlass: true } : {};
   }
 
   private collectDefm(stmt: DefmDef): void {
@@ -457,6 +521,7 @@ export class SymbolCollector {
         name: stmt.name.name,
         kind: "defm",
         location: { uri: this.uri, range: stmt.name.range },
+        ...this.multiclassMembership(),
       });
     }
 
@@ -475,9 +540,7 @@ export class SymbolCollector {
     const previousScope = this.currentScope;
     this.currentScope = `defset:${stmt.name.name}`;
 
-    for (const bodyStmt of stmt.body) {
-      this.collectStatement(bodyStmt);
-    }
+    this.collectBody(stmt.body);
 
     this.currentScope = previousScope;
   }
@@ -489,6 +552,11 @@ export class SymbolCollector {
       location: { uri: this.uri, range: stmt.name.range },
       scope: this.currentScope,
     });
+    if (!this.bodyBindings) {
+      this.bodyBindings = new Map(this.nameBindings);
+      this.nameBindings = this.bodyBindings;
+    }
+    this.bodyBindings.set(stmt.name.name, undefined);
 
     this.collectExpression(stmt.value);
   }
@@ -534,9 +602,7 @@ export class SymbolCollector {
     }
 
     this.currentScope = letScope;
-    for (const bodyStmt of stmt.body) {
-      this.collectStatement(bodyStmt);
-    }
+    this.collectBody(stmt.body);
 
     this.currentScope = previousScope;
   }
@@ -554,12 +620,19 @@ export class SymbolCollector {
 
     this.collectExpression(stmt.iterRange);
 
+    const previousBindings = this.nameBindings;
+    this.nameBindings = withIterator(previousBindings, stmt);
     this.currentScope = foreachScope;
-    for (const bodyStmt of stmt.body) {
-      this.collectStatement(bodyStmt);
-    }
+    this.collectBody(stmt.body);
 
     this.currentScope = previousScope;
+    this.nameBindings = previousBindings;
+  }
+
+  private collectIf(stmt: IfStatement): void {
+    this.collectExpression(stmt.condition);
+    this.collectBody(stmt.thenBody);
+    this.collectBody(stmt.elseBody);
   }
 
   private collectClassRef(ref: ClassRef): void {

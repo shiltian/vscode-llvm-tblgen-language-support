@@ -167,6 +167,10 @@ function isHexDigit(c: number): boolean {
   return isDigit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
 }
 
+function isPasteOperator(token: Token | undefined): boolean {
+  return token?.type === "operator" && token.value === "#";
+}
+
 export class Lexer {
   private text: string;
   private pos: number = 0;
@@ -440,41 +444,68 @@ export class Parser {
     };
   }
 
-  private parsePasteName(): Identifier {
-    const start = this.peek().range.start;
-    const name = this.collectObjectNameText();
+  private parsePasteName(): { name: Identifier; nameParts?: Identifier[] } {
+    const token = this.peek();
+    const next = this.tokens[this.pos + 1];
+    if (
+      token.type === "identifier" &&
+      next !== undefined &&
+      this.isObjectNameTerminator(next)
+    ) {
+      this.advance();
+      return {
+        name: { type: "Identifier", name: token.value, range: token.range },
+      };
+    }
+
+    const start = token.range.start;
+    const { text, identifiers } = this.collectObjectName();
     const end = this.previousTokenEnd();
 
-    return {
+    const name: Identifier = {
       type: "Identifier",
-      name,
+      name: text,
       range: { start, end },
     };
+    const isPlain = identifiers.length === 1 && identifiers[0].name === text;
+    return isPlain ? { name } : { name, nameParts: identifiers };
   }
 
-  private collectObjectNameText(): string {
+  private collectObjectName(): { text: string; identifiers: Identifier[] } {
     const parts: string[] = [];
+    const identifiers: Identifier[] = [];
     const state = {
       angleDepth: 0,
       parenDepth: 0,
       bracketDepth: 0,
       braceDepth: 0,
     };
+    let previous: Token | undefined;
 
     while (!this.match("eof", "")) {
       const token = this.peek();
-      if (
+      const topLevel =
         state.angleDepth === 0 &&
         state.parenDepth === 0 &&
         state.bracketDepth === 0 &&
-        state.braceDepth === 0 &&
-        this.isObjectNameTerminator(token)
-      ) {
+        state.braceDepth === 0;
+      if (topLevel && this.isObjectNameTerminator(token)) {
         break;
       }
 
       const consumed = this.advance();
       parts.push(this.tokenText(consumed));
+      if (consumed.type === "identifier") {
+        const isField =
+          previous?.type === "punctuation" && previous.value === ".";
+        identifiers.push(
+          this.identifierFrom(
+            consumed,
+            !isField && (topLevel || isPasteOperator(previous)),
+          ),
+        );
+      }
+      previous = consumed;
 
       if (consumed.type !== "punctuation") {
         continue;
@@ -508,7 +539,23 @@ export class Parser {
       }
     }
 
-    return parts.join("");
+    return { text: parts.join(""), identifiers };
+  }
+
+  /**
+   * The identifier just consumed. A `Class<...>` is never in name mode, so
+   * this must be called before consuming the next token.
+   */
+  private identifierFrom(token: Token, nameMode: boolean): Identifier {
+    const identifier: Identifier = {
+      type: "Identifier",
+      name: token.value,
+      range: token.range,
+    };
+    if (nameMode && !this.match("punctuation", "<")) {
+      identifier.nameMode = true;
+    }
+    return identifier;
   }
 
   private isNamePartStart(token: Token): boolean {
@@ -787,6 +834,7 @@ export class Parser {
       braceDepth: 0,
     };
 
+    let previous: Token | undefined;
     while (!this.match("eof", "")) {
       const token = this.peek();
       if (shouldStop(token, state)) {
@@ -796,12 +844,11 @@ export class Parser {
       const consumed = this.advance();
       parts.push(this.tokenText(consumed));
       if (consumed.type === "identifier") {
-        identifiers.push({
-          type: "Identifier",
-          name: consumed.value,
-          range: consumed.range,
-        });
+        identifiers.push(
+          this.identifierFrom(consumed, isPasteOperator(previous)),
+        );
       }
+      previous = consumed;
 
       if (consumed.type !== "punctuation") {
         continue;
@@ -1167,8 +1214,9 @@ export class Parser {
     this.advance(); // def
 
     let name: Identifier | null = null;
+    let nameParts: Identifier[] | undefined;
     if (this.isNamePartStart(this.peek())) {
-      name = this.parsePasteName();
+      ({ name, nameParts } = this.parsePasteName());
     }
 
     const parentClasses = this.parseParentClasses();
@@ -1181,6 +1229,7 @@ export class Parser {
     return {
       type: "RecordDef",
       name,
+      nameParts,
       parentClasses,
       body,
       range: { start, end: this.peek().range.start },
@@ -1211,8 +1260,9 @@ export class Parser {
     this.advance(); // defm
 
     let name: Identifier | null = null;
+    let nameParts: Identifier[] | undefined;
     if (this.isNamePartStart(this.peek())) {
-      name = this.parsePasteName();
+      ({ name, nameParts } = this.parsePasteName());
     }
 
     const parentClasses = this.parseParentClasses();
@@ -1224,6 +1274,7 @@ export class Parser {
     return {
       type: "DefmDef",
       name,
+      nameParts,
       parentClasses,
       range: { start, end: this.peek().range.start },
     };

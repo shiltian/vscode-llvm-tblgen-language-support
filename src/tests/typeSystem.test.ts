@@ -469,3 +469,51 @@ test("addClass invalidates cached inherited fields of existing subclasses", () =
   });
   assert.equal(typeSystem.getAllFields("Child").has("F"), true);
 });
+
+function classInfo(
+  name: string,
+  kind: ClassInfo["kind"],
+  uri: string,
+  fields: FieldInfo[] = [],
+): ClassInfo {
+  return {
+    name,
+    kind,
+    location: {
+      uri,
+      range: {
+        start: { line: 0, character: 0 },
+        end: { line: 0, character: name.length },
+      },
+    },
+    uri,
+    parentClasses: [],
+    arguments: [],
+    fields: new Map(fields.map((f) => [f.name, f])),
+    isForwardDeclaration: false,
+  };
+}
+
+test("classes, records and multiclasses of the same name coexist", () => {
+  const typeSystem = new TypeSystem();
+  const uri = "file:///namespaces.td";
+
+  addClass(typeSystem, classInfo("Foo", "class", uri, [field("F", uri, 1)]));
+  addClass(typeSystem, classInfo("Foo", "multiclass", uri));
+  addClass(typeSystem, classInfo("Foo", "def", uri, [field("G", uri, 3)]));
+
+  assert.equal(typeSystem.getClass("Foo")?.kind, "class");
+  assert.equal(typeSystem.getMulticlass("Foo")?.kind, "multiclass");
+  assert.equal(typeSystem.getAllClasses().length, 3);
+  assert.equal(typeSystem.findFieldDefinition("Foo", "F")?.name, "F");
+});
+
+test("clearFile keeps a same-named class from another file", () => {
+  const typeSystem = new TypeSystem();
+
+  addClass(typeSystem, classInfo("X", "class", "file:///a.td"));
+  addClass(typeSystem, classInfo("X", "class", "file:///b.td"));
+  typeSystem.clearFile("file:///a.td");
+
+  assert.equal(typeSystem.getClass("X")?.uri, "file:///b.td");
+});

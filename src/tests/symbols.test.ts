@@ -150,6 +150,87 @@ test("findDefinition prefers non-forward declaration", () => {
   assert.equal(def.isForwardDeclaration, false);
 });
 
+test("findFirstDefinition filters by predicate and prefers definitions", () => {
+  const table = new SymbolTable();
+  const uri = "file:///first.td";
+
+  table.addSymbol(makeSymbol("Foo", uri, true));
+  table.addSymbol({ ...makeSymbol("Foo", uri), kind: "def" });
+  table.addSymbol(makeSymbol("Foo", uri, false));
+  table.addSymbol(makeSymbol("Bar", uri, true));
+
+  const isClass = (s: Symbol) => s.kind === "class";
+  assert.equal(table.findFirstDefinition("Foo", isClass)?.kind, "class");
+  assert.equal(
+    table.findFirstDefinition("Foo", isClass)?.isForwardDeclaration,
+    false,
+  );
+  assert.equal(
+    table.findFirstDefinition("Foo", (s) => s.kind === "def")?.kind,
+    "def",
+  );
+  assert.equal(
+    table.findFirstDefinition("Foo", (s) => s.kind === "multiclass"),
+    undefined,
+  );
+  assert.equal(
+    table.findFirstDefinition("Bar", isClass)?.isForwardDeclaration,
+    true,
+  );
+});
+
+test("foreach-generated def names are registered as synthetic defs", () => {
+  const table = collectSymbols(`foreach Index = 0...2 in
+  def sub#Index : SubRegIndex;
+foreach Type = ["I", "U"] in
+  foreach Index = 0-1 in
+    def Type#Index#"_8bit" : Extract;
+defvar Suffix = "_x";
+foreach I = [1] in
+  def V#I#Suffix : Base;
+`);
+
+  for (const name of ["sub0", "sub1", "sub2"]) {
+    const symbol = table.findDefinition(name);
+    assert.ok(symbol, name);
+    assert.equal(symbol.kind, "def");
+    assert.equal(symbol.isSynthetic, true);
+    assert.equal(symbol.location.range.start.line, 1);
+  }
+  for (const name of ["I0_8bit", "I1_8bit", "U0_8bit", "U1_8bit"]) {
+    assert.ok(table.findDefinition(name), name);
+  }
+  // Suffix is a defvar, whose value is not evaluated.
+  assert.equal(table.findDefinition("V1Suffix"), undefined);
+  assert.equal(table.findDefinition("V1_x"), undefined);
+});
+
+test("defs in a multiclass are marked and get no generated names", () => {
+  const table = collectSymbols(`multiclass M {
+  foreach I = [1] in
+    def _#I : Base;
+  def _y : Base;
+}
+def Top : Base;
+`);
+
+  assert.equal(table.findDefinition("_1"), undefined);
+  assert.equal(table.findDefinition("_y")?.inMulticlass, true);
+  assert.equal(table.findDefinition("Top")?.inMulticlass, undefined);
+});
+
+test("defs in if statements are collected", () => {
+  const table = collectSymbols(`if 1 then {
+  def InThen : Base;
+} else {
+  def InElse : Base;
+}
+`);
+
+  assert.ok(table.findDefinition("InThen"));
+  assert.ok(table.findDefinition("InElse"));
+});
+
 test("getSymbolAtPosition prefers references over symbols", () => {
   const table = new SymbolTable();
   const uri = "file:///position.td";

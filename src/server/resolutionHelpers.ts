@@ -7,6 +7,13 @@ import {
   Symbol,
 } from "./types";
 import { TypeInfo } from "./typeSystem";
+import {
+  NAME_MARKER,
+  NamePattern,
+  evaluateName,
+  evaluateNamePatterns,
+  withIterator,
+} from "./nameEvaluation";
 
 export function isSameRange(a: Range, b: Range): boolean {
   return (
@@ -114,12 +121,16 @@ export function inferTypeFromExpression(
   return { kind: "class", name: castTypeName };
 }
 
-function collectDefSuffixes(
+type FindMulticlass = (name: string) => MultiClassDef | undefined;
+type Bindings = Map<string, readonly string[] | undefined>;
+
+/** The record names a multiclass generates, relative to the defm name. */
+function multiclassNamePatterns(
   mc: MultiClassDef,
-  findMulticlassNode: (name: string) => MultiClassDef | undefined,
-  cache: Map<string, Set<string>>,
+  findMulticlassNode: FindMulticlass,
+  cache: Map<string, NamePattern[]>,
   visiting: Set<string> = new Set(),
-): Set<string> {
+): NamePattern[] {
   const cacheKey = mc.name.name;
   const cached = cache.get(cacheKey);
   if (cached) {
@@ -128,123 +139,150 @@ function collectDefSuffixes(
 
   if (visiting.has(cacheKey)) {
     // Cycle guard for malformed recursive multiclass graphs.
-    return new Set();
+    return [];
   }
 
   visiting.add(cacheKey);
 
-  const suffixes = new Set<string>();
+  const patterns = new Map<string, NamePattern>();
+  const add = (pattern: NamePattern) =>
+    patterns.set(`${pattern.prefix}\0${pattern.suffix}`, pattern);
 
-  // Inherit suffixes from parent multiclasses first.
+  // Inherit names from parent multiclasses first.
   for (const parent of mc.parentClasses) {
     const parentMc = findMulticlassNode(parent.name.name);
     if (parentMc) {
-      for (const inherited of collectDefSuffixes(
+      multiclassNamePatterns(
         parentMc,
         findMulticlassNode,
         cache,
         visiting,
-      )) {
-        suffixes.add(inherited);
-      }
+      ).forEach(add);
     }
   }
 
-  // Then collect local body suffixes (defs, nested defm, and control-flow bodies).
-  collectDefSuffixesFromBody(
+  // Template arguments have unknown values in names.
+  const bindings: Bindings = new Map(
+    mc.templateArgs.map((arg) => [arg.name.name, undefined]),
+  );
+  collectBodyNamePatterns(
     mc.body,
+    bindings,
     findMulticlassNode,
-    suffixes,
+    add,
     cache,
     visiting,
   );
 
   visiting.delete(cacheKey);
 
-  // Normalize order for deterministic behavior and cache the normalized set.
-  const sortedSuffixes = new Set(Array.from(suffixes).sort());
-  cache.set(cacheKey, sortedSuffixes);
-  return sortedSuffixes;
+  // Normalize order for deterministic behavior and cache the result.
+  const sorted = Array.from(patterns.entries())
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([, pattern]) => pattern);
+  cache.set(cacheKey, sorted);
+  return sorted;
 }
 
-function collectDefSuffixesFromBody(
+function collectBodyNamePatterns(
   body: Statement[],
-  findMulticlassNode: (name: string) => MultiClassDef | undefined,
-  suffixes: Set<string>,
-  cache: Map<string, Set<string>>,
+  outerBindings: Bindings,
+  findMulticlassNode: FindMulticlass,
+  add: (pattern: NamePattern) => void,
+  cache: Map<string, NamePattern[]>,
   visiting: Set<string>,
 ): void {
+  const bindings: Bindings = new Map(outerBindings);
   for (const stmt of body) {
-    if (stmt.type === "RecordDef" && stmt.name) {
-      suffixes.add(stmt.name.name);
+    if (stmt.type === "DefvarDef") {
+      bindings.set(stmt.name.name, undefined);
+    } else if (stmt.type === "RecordDef" && stmt.name) {
+      evaluateNamePatterns(stmt.name.name, bindings)?.forEach(add);
     } else if (stmt.type === "DefmDef" && stmt.name) {
-      // Nested defm: composite suffix = defm_name + sub-multiclass suffixes
+      // Nested defm: its own name around the names of its multiclasses.
+      const outer = evaluateNamePatterns(stmt.name.name, bindings) ?? [];
       for (const parent of stmt.parentClasses) {
         const nestedMc = findMulticlassNode(parent.name.name);
-        if (nestedMc) {
-          for (const sub of collectDefSuffixes(
-            nestedMc,
-            findMulticlassNode,
-            cache,
-            visiting,
-          )) {
-            suffixes.add(stmt.name.name + sub);
+        if (!nestedMc) {
+          continue;
+        }
+        for (const inner of multiclassNamePatterns(
+          nestedMc,
+          findMulticlassNode,
+          cache,
+          visiting,
+        )) {
+          for (const pattern of outer) {
+            add({
+              prefix: inner.prefix + pattern.prefix,
+              suffix: pattern.suffix + inner.suffix,
+            });
           }
         }
       }
-    } else if (
-      stmt.type === "DefsetDef" ||
-      stmt.type === "ForeachStatement" ||
-      stmt.type === "LetStatement"
-    ) {
-      collectDefSuffixesFromBody(
+    } else if (stmt.type === "ForeachStatement") {
+      collectBodyNamePatterns(
         stmt.body,
+        withIterator(bindings, stmt),
         findMulticlassNode,
-        suffixes,
+        add,
+        cache,
+        visiting,
+      );
+    } else if (stmt.type === "DefsetDef" || stmt.type === "LetStatement") {
+      collectBodyNamePatterns(
+        stmt.body,
+        bindings,
+        findMulticlassNode,
+        add,
         cache,
         visiting,
       );
     } else if (stmt.type === "IfStatement") {
-      collectDefSuffixesFromBody(
-        stmt.thenBody,
-        findMulticlassNode,
-        suffixes,
-        cache,
-        visiting,
-      );
-      collectDefSuffixesFromBody(
-        stmt.elseBody,
-        findMulticlassNode,
-        suffixes,
-        cache,
-        visiting,
-      );
+      for (const branch of [stmt.thenBody, stmt.elseBody]) {
+        collectBodyNamePatterns(
+          branch,
+          bindings,
+          findMulticlassNode,
+          add,
+          cache,
+          visiting,
+        );
+      }
     }
   }
 }
 
 function collectCompositeDefmSymbolsFromStatements(
   statements: Statement[],
+  outerBindings: Bindings,
   uri: string,
-  findMulticlassNode: (name: string) => MultiClassDef | undefined,
-  suffixCache: Map<string, Set<string>>,
+  findMulticlassNode: FindMulticlass,
+  cache: Map<string, NamePattern[]>,
   collected: Symbol[],
 ): void {
+  const bindings: Bindings = new Map(outerBindings);
   for (const stmt of statements) {
-    if (stmt.type === "DefmDef" && stmt.name) {
-      const defmName = stmt.name.name;
+    if (stmt.type === "DefvarDef") {
+      bindings.set(stmt.name.name, undefined);
+    } else if (stmt.type === "DefmDef" && stmt.name) {
+      const defmNames = (evaluateName(stmt.name.name, bindings) ?? []).filter(
+        (name) => !name.includes(NAME_MARKER),
+      );
       const defmLocation = { uri, range: stmt.name.range };
       const compositeNames = new Set<string>();
       for (const parent of stmt.parentClasses) {
         const mcDef = findMulticlassNode(parent.name.name);
-        if (mcDef) {
-          const suffixes = collectDefSuffixes(
-            mcDef,
-            findMulticlassNode,
-            suffixCache,
-          );
-          for (const suffix of suffixes) {
-            compositeNames.add(defmName + suffix);
+        if (!mcDef) {
+          continue;
+        }
+        for (const pattern of multiclassNamePatterns(
+          mcDef,
+          findMulticlassNode,
+          cache,
+        )) {
+          for (const defmName of defmNames) {
+            compositeNames.add(pattern.prefix + defmName + pattern.suffix);
           }
         }
       }
@@ -257,33 +295,35 @@ function collectCompositeDefmSymbolsFromStatements(
           isSynthetic: true,
         });
       }
-    } else if (
-      stmt.type === "DefsetDef" ||
-      stmt.type === "ForeachStatement" ||
-      stmt.type === "LetStatement"
-    ) {
+    } else if (stmt.type === "ForeachStatement") {
       collectCompositeDefmSymbolsFromStatements(
         stmt.body,
+        withIterator(bindings, stmt),
         uri,
         findMulticlassNode,
-        suffixCache,
+        cache,
+        collected,
+      );
+    } else if (stmt.type === "DefsetDef" || stmt.type === "LetStatement") {
+      collectCompositeDefmSymbolsFromStatements(
+        stmt.body,
+        bindings,
+        uri,
+        findMulticlassNode,
+        cache,
         collected,
       );
     } else if (stmt.type === "IfStatement") {
-      collectCompositeDefmSymbolsFromStatements(
-        stmt.thenBody,
-        uri,
-        findMulticlassNode,
-        suffixCache,
-        collected,
-      );
-      collectCompositeDefmSymbolsFromStatements(
-        stmt.elseBody,
-        uri,
-        findMulticlassNode,
-        suffixCache,
-        collected,
-      );
+      for (const branch of [stmt.thenBody, stmt.elseBody]) {
+        collectCompositeDefmSymbolsFromStatements(
+          branch,
+          bindings,
+          uri,
+          findMulticlassNode,
+          cache,
+          collected,
+        );
+      }
     }
   }
 }
@@ -291,15 +331,15 @@ function collectCompositeDefmSymbolsFromStatements(
 export function computeCompositeDefmSymbols(
   statements: Statement[],
   uri: string,
-  findMulticlassNode: (name: string) => MultiClassDef | undefined,
+  findMulticlassNode: FindMulticlass,
 ): Symbol[] {
   const symbols: Symbol[] = [];
-  const suffixCache = new Map<string, Set<string>>();
   collectCompositeDefmSymbolsFromStatements(
     statements,
+    new Map(),
     uri,
     findMulticlassNode,
-    suffixCache,
+    new Map(),
     symbols,
   );
   return symbols;
